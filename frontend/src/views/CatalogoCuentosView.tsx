@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useLayoutEffect, useRef, useState } from 'react';
 import {
   PerfilNino,
   Cuento,
@@ -7,6 +7,9 @@ import {
   VistaActiva,
 } from '../types/meexuu';
 import { obtenerReglaSenaLSM } from '../utils/lsmClassifier';
+import { useConexion } from '../utils/conexion';
+import { ReferenciaSena } from './ReferenciaSena';
+import { tieneVideoSena, videoArticulacion, VideoDidactico, VideoSena } from './VideoDidactico';
 
 /* =============================================================================
  * CATÁLOGO DE CUENTOS LSM Y NARRATIVA
@@ -50,16 +53,45 @@ const ETIQUETA_NIVEL: Record<NivelLectura, string> = {
   LECTOR_AVANZADO: '🌱 Nivel 3',
 };
 
+function leerUltimaEscena(idPerfil: number, idCuento: number): number | null {
+  try {
+    const valor = localStorage.getItem(`cuento-escena:${idPerfil}:${idCuento}`);
+    return valor === null ? null : Number(valor);
+  } catch {
+    return null;
+  }
+}
+
 export const CatalogoCuentosView: React.FC<CatalogoCuentosViewProps> = ({
   perfilActivo,
   cuentos,
   onNavigate,
   onPracticarEjercicio,
 }) => {
+  const enLinea = useConexion();
   const esNoLector = perfilActivo.nivel_lectura === 'NO_LECTOR';
   const [filtroNivel, setFiltroNivel] = useState<'TODOS' | NivelLectura>('TODOS');
   const [cuentoAbierto, setCuentoAbierto] = useState<Cuento | null>(null);
   const [escena, setEscena] = useState(0);
+  const encabezadoRef = useRef<HTMLHeadingElement>(null);
+  const estabaAbierto = useRef(false);
+
+  useLayoutEffect(() => {
+    const abierto = Boolean(cuentoAbierto);
+    if (estabaAbierto.current === abierto) return;
+    estabaAbierto.current = abierto;
+    const cuadro = requestAnimationFrame(() => encabezadoRef.current?.focus());
+    return () => cancelAnimationFrame(cuadro);
+  }, [cuentoAbierto]);
+
+  const guardarEscena = (idCuento: number, idEjercicio: number | undefined) => {
+    if (idEjercicio === undefined) return;
+    try {
+      localStorage.setItem(`cuento-escena:${perfilActivo.id_perfil}:${idCuento}`, String(idEjercicio));
+    } catch {
+      // La navegación sigue disponible si el navegador bloquea el almacenamiento.
+    }
+  };
 
   const abrirCuentoConReanudacion = (cuento: Cuento) => {
     setCuentoAbierto(cuento);
@@ -67,7 +99,11 @@ export const CatalogoCuentosView: React.FC<CatalogoCuentosViewProps> = ({
       (a, b) => a.orden_en_cuento - b.orden_en_cuento
     );
     const primeraPendiente = ejercicios.findIndex((ejercicio) => !ejercicio.aprobada);
-    setEscena(primeraPendiente < 0 ? 0 : primeraPendiente);
+    const ultimaEscena = leerUltimaEscena(perfilActivo.id_perfil, cuento.id_cuento);
+    const indiceGuardado = ejercicios.findIndex((ejercicio) => ejercicio.id_ejercicio === ultimaEscena);
+    const indice = indiceGuardado < 0 ? Math.max(0, primeraPendiente) : indiceGuardado;
+    setEscena(indice);
+    guardarEscena(cuento.id_cuento, ejercicios[indice]?.id_ejercicio);
   };
 
   const cerrarCuento = () => {
@@ -83,8 +119,13 @@ export const CatalogoCuentosView: React.FC<CatalogoCuentosViewProps> = ({
       .slice()
       .sort((a, b) => a.orden_en_cuento - b.orden_en_cuento);
     const total = Math.max(ejercicios.length, 1);
+    const irAEscena = (indice: number) => {
+      setEscena(indice);
+      guardarEscena(cuentoAbierto.id_cuento, ejercicios[indice]?.id_ejercicio);
+    };
     const ej = ejercicios[escena];
     const reglaEscena = ej ? obtenerReglaSenaLSM(ej.palabra_o_sena) : null;
+    const clipOral = ej && cuentoAbierto.tipo === 'ARTICULACION' ? videoArticulacion(ej.palabra_o_sena) : undefined;
     const aprobadas = ejercicios.filter((ejercicio) => ejercicio.aprobada).length;
     const cuentoCompleto = ejercicios.length > 0 && aprobadas === ejercicios.length;
     const avance = Math.round((aprobadas / total) * 100);
@@ -107,12 +148,30 @@ export const CatalogoCuentosView: React.FC<CatalogoCuentosViewProps> = ({
           </button>
           <h1
             id="titulo-narrativa"
+            ref={encabezadoRef}
+            tabIndex={-1}
             className="section-title"
             style={{ fontSize: '1.25rem', flex: 1 }}
           >
             {cuentoAbierto.titulo}
           </h1>
         </div>
+
+        {cuentoAbierto.id_cuento >= 1 && cuentoAbierto.id_cuento <= 9 && (
+          <details
+            className="card-aaa cuento-video"
+            onToggle={(evento) => {
+              if (!evento.currentTarget.open) evento.currentTarget.querySelector('video')?.pause();
+            }}
+          >
+            <summary>▶ Ver cuento completo</summary>
+            <VideoDidactico
+              src={`/videos/cuentos/${String(cuentoAbierto.id_cuento).padStart(2, '0')}.mp4`}
+              titulo={`Narración de ${cuentoAbierto.titulo}`}
+              muted={cuentoAbierto.tipo === 'LSM'}
+            />
+          </details>
+        )}
 
         <div
           style={{
@@ -128,27 +187,15 @@ export const CatalogoCuentosView: React.FC<CatalogoCuentosViewProps> = ({
             padding: '20px',
           }}
         >
-          {cuentoAbierto.tipo === 'LSM' && reglaEscena?.youtubeId ? (
-            <div
-              style={{
-                width: '100%',
-                maxWidth: '420px',
-                borderRadius: '14px',
-                overflow: 'hidden',
-                border: '2px solid #0F172A',
-                backgroundColor: '#000',
-              }}
-            >
-              <iframe
-                width="100%"
-                height="220"
-                src={`https://www.youtube.com/embed/${reglaEscena.youtubeId}?rel=0`}
-                title={`Video WikiSigns LSM: ${ej?.palabra_o_sena}`}
-                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-                allowFullScreen
-                style={{ display: 'block', border: 0 }}
-              />
+          {cuentoAbierto.tipo === 'LSM' && enLinea && reglaEscena && tieneVideoSena(reglaEscena) ? (
+            <VideoSena regla={reglaEscena} />
+          ) : cuentoAbierto.tipo === 'LSM' && reglaEscena ? (
+            <div>
+              <ReferenciaSena regla={reglaEscena} imagen={ej?.imagen_sena} />
+              <ol>{reglaEscena.pasos.map((paso) => <li key={paso}>{paso.replace(/^\d+\.\s*/, '')}</li>)}</ol>
             </div>
+          ) : clipOral ? (
+            <VideoDidactico src={clipOral} titulo={`Cómo articular ${ej?.palabra_o_sena}`} />
           ) : (
             <div style={{ fontSize: '4.6rem', lineHeight: 1 }} aria-hidden="true">
               {cuentoAbierto.imagen_portada || '🐰🌙'}
@@ -207,7 +254,7 @@ export const CatalogoCuentosView: React.FC<CatalogoCuentosViewProps> = ({
                 type="button"
                 className={indice === escena ? 'btn-primary-aaa' : 'btn-secondary-aaa'}
                 aria-pressed={indice === escena}
-                onClick={() => setEscena(indice)}
+                onClick={() => irAEscena(indice)}
               >
                 {ejercicio.aprobada ? '✓ ' : ''}{ejercicio.palabra_o_sena}
               </button>
@@ -218,7 +265,7 @@ export const CatalogoCuentosView: React.FC<CatalogoCuentosViewProps> = ({
               type="button"
               className="btn-secondary-aaa"
               disabled={escena === 0}
-              onClick={() => setEscena((actual) => Math.max(0, actual - 1))}
+              onClick={() => irAEscena(escena - 1)}
               aria-label="Seña anterior"
             >
               ← Anterior
@@ -230,9 +277,7 @@ export const CatalogoCuentosView: React.FC<CatalogoCuentosViewProps> = ({
               type="button"
               className="btn-secondary-aaa"
               disabled={escena >= ejercicios.length - 1}
-              onClick={() =>
-                setEscena((actual) => Math.min(ejercicios.length - 1, actual + 1))
-              }
+              onClick={() => irAEscena(escena + 1)}
               aria-label="Siguiente seña"
             >
               Siguiente →
@@ -253,7 +298,7 @@ export const CatalogoCuentosView: React.FC<CatalogoCuentosViewProps> = ({
               <button
                 type="button"
                 className="btn-primary-aaa"
-                onClick={() => setEscena(0)}
+                onClick={() => irAEscena(0)}
               >
                 Rehacer cuento desde el inicio
               </button>
@@ -325,6 +370,8 @@ export const CatalogoCuentosView: React.FC<CatalogoCuentosViewProps> = ({
           </button>
           <h1
             id="titulo-biblioteca"
+            ref={encabezadoRef}
+            tabIndex={-1}
             className="section-title"
             style={{ fontSize: '1.25rem' }}
           >
@@ -387,6 +434,10 @@ export const CatalogoCuentosView: React.FC<CatalogoCuentosViewProps> = ({
               .filter((anterior) => anterior.orden_dificultad === cuento.orden_dificultad - 1)
               .every((anterior) => anterior.progreso_usuario?.estado === 'COMPLETADO');
           const ejercicios = cuento.ejercicios || [];
+          const ultimaEscena = leerUltimaEscena(perfilActivo.id_perfil, cuento.id_cuento);
+          const tieneEscenaGuardada = ejercicios.some(
+            (ejercicio) => ejercicio.id_ejercicio === ultimaEscena
+          );
           const progresoPorcentaje = ejercicios.length
             ? Math.round(
                 (ejercicios.filter((ejercicio) => ejercicio.aprobada).length /
@@ -449,7 +500,7 @@ export const CatalogoCuentosView: React.FC<CatalogoCuentosViewProps> = ({
                 >
                   {completado
                     ? '★★★'
-                    : enProgreso
+                    : (enProgreso || tieneEscenaGuardada)
                     ? `${progresoPorcentaje}% completado`
                     : '☆☆☆'}
                 </span>
@@ -523,7 +574,7 @@ export const CatalogoCuentosView: React.FC<CatalogoCuentosViewProps> = ({
                 <span>
                   {!nivelAnteriorCompleto
                     ? 'Cuento bloqueado'
-                    : enProgreso
+                    : (enProgreso || tieneEscenaGuardada)
                     ? 'Continuar cuento'
                     : completado
                     ? 'Volver a hacer cuento'

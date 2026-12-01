@@ -6,6 +6,7 @@ import perfilesRoutes from './routes/perfilesRoutes';
 import cuentosRoutes from './routes/cuentosRoutes';
 import metricasRoutes from './routes/metricasRoutes';
 import recompensasRoutes from './routes/recompensasRoutes';
+import tutorRoutes from './routes/tutorRoutes';
 
 dotenv.config();
 
@@ -38,6 +39,7 @@ app.get('/api/health', async (_req: Request, res: Response) => {
 });
 
 // Rutas Modulares conforme a la Arquitectura de 4 Capas y Casos de Uso
+app.use('/api/tutor', tutorRoutes);
 app.use('/api/perfiles', perfilesRoutes);
 app.use('/api/cuentos', cuentosRoutes);
 app.use('/api/metricas', metricasRoutes);

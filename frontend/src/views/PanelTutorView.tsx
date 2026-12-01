@@ -1,30 +1,28 @@
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   PerfilNino,
   EstadisticasPerfilData,
   TipoSordera,
   NivelLectura,
-  VistaActiva,
 } from '../types/meexuu';
 import {
   fetchEstadisticasPerfil,
   actualizarPerfilAdaptativo,
+  SesionTutorVencida,
 } from '../services/api';
 
 interface PanelTutorViewProps {
-  perfiles: PerfilNino[];
+  token: string;
+  onSesionVencida: () => void;
   perfilActivo: PerfilNino;
-  onSelectPerfil: (perfil: PerfilNino) => void;
   onPerfilActualizado: (perfil: PerfilNino) => void;
-  onNavigate: (vista: VistaActiva, path?: string) => void;
 }
 
 export const PanelTutorView: React.FC<PanelTutorViewProps> = ({
-  perfiles,
+  token,
+  onSesionVencida,
   perfilActivo,
-  onSelectPerfil,
   onPerfilActualizado,
-  onNavigate,
 }) => {
   const [estadisticas, setEstadisticas] = useState<EstadisticasPerfilData | null>(
     null
@@ -39,34 +37,49 @@ export const PanelTutorView: React.FC<PanelTutorViewProps> = ({
   );
   const [mensajeGuardado, setMensajeGuardado] = useState<string | null>(null);
 
-  const cargarEstadisticasReales = useCallback((idPerfil: number) => {
-    setCargando(true);
-    fetchEstadisticasPerfil(idPerfil)
-      .then((data) => setEstadisticas(data))
-      .finally(() => setCargando(false));
-  }, []);
+  const [errorPanel, setErrorPanel] = useState('');
+  const [guardando, setGuardando] = useState(false);
 
   useEffect(() => {
-    setTipoSorderaEdit(perfilActivo.tipo_sordera);
-    setNivelLecturaEdit(perfilActivo.nivel_lectura);
-    cargarEstadisticasReales(perfilActivo.id_perfil);
-  }, [perfilActivo, cargarEstadisticasReales]);
+    let activo = true;
+    fetchEstadisticasPerfil(perfilActivo.id_perfil, token)
+      .then((data) => { if (activo) setEstadisticas(data); })
+      .catch((error) => {
+        if (!activo) return;
+        if (error instanceof SesionTutorVencida) onSesionVencida();
+        else setErrorPanel('No se pudo cargar el progreso del perfil.');
+      })
+      .finally(() => { if (activo) setCargando(false); });
+    return () => { activo = false; };
+  }, [perfilActivo.id_perfil, token, onSesionVencida]);
 
   const handleGuardarAdaptabilidad = async (e: React.FormEvent) => {
     e.preventDefault();
-    const actualizado = await actualizarPerfilAdaptativo(perfilActivo.id_perfil, {
-      tipo_sordera: tipoSorderaEdit,
-      nivel_lectura: nivelLecturaEdit,
-    });
-    onPerfilActualizado(actualizado);
-    setMensajeGuardado('✓ Perfil actualizado en PostgreSQL');
-    setTimeout(() => setMensajeGuardado(null), 3500);
+    if (guardando) return;
+    setGuardando(true);
+    setErrorPanel('');
+    setMensajeGuardado(null);
+    try {
+      const actualizado = await actualizarPerfilAdaptativo(perfilActivo.id_perfil, token, {
+        tipo_sordera: tipoSorderaEdit,
+        nivel_lectura: nivelLecturaEdit,
+      });
+      onPerfilActualizado(actualizado);
+      setEstadisticas((datos) => datos ? { ...datos, perfil: actualizado } : datos);
+      setMensajeGuardado('✓ Perfil actualizado');
+    } catch (error) {
+      if (error instanceof SesionTutorVencida) onSesionVencida();
+      else setErrorPanel('No se pudieron guardar los cambios del perfil.');
+    } finally {
+      setGuardando(false);
+    }
   };
 
   const nombreCorto = perfilActivo.nombre_apodo.split('(')[0].trim();
 
   return (
     <section aria-labelledby="titulo-panel-seguimiento">
+      {errorPanel && <p role="alert">{errorPanel}</p>}
       {/* =====================================================================
           BOCETO 6 (Fase 1, Act. 6, p. 21): "Panel de seguimiento"
           1. Píldora superior centrada: "Panel de seguimiento de [Nombre]"
@@ -76,50 +89,7 @@ export const PanelTutorView: React.FC<PanelTutorViewProps> = ({
           5. Tarjeta horizontal inferior: "Actividad semanal" (con datos reales de BD)
          ===================================================================== */}
 
-      {/* Barra de retorno + selector de niño supervisado */}
-      <div
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: '8px',
-          marginBottom: '12px',
-        }}
-      >
-        <button
-          type="button"
-          className="btn-back-circle"
-          onClick={() => onNavigate('CATALOGO_CUENTOS', '/cuentos')}
-          aria-label="Volver al menú principal"
-        >
-          ←
-        </button>
-
-        <select
-          aria-label="Seleccionar perfil del niño supervisado"
-          className="form-input-aaa"
-          style={{
-            flex: 1,
-            minHeight: '48px',
-            padding: '6px 10px',
-            fontSize: '0.84rem',
-            fontWeight: 700,
-          }}
-          value={perfilActivo.id_perfil}
-          onChange={(e) => {
-            const found = perfiles.find(
-              (p) => p.id_perfil === Number(e.target.value)
-            );
-            if (found) onSelectPerfil(found);
-          }}
-        >
-          {perfiles.map((p) => (
-            <option key={p.id_perfil} value={p.id_perfil}>
-              {p.nombre_apodo}
-            </option>
-          ))}
-        </select>
-
+      <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: '12px' }}>
         <button
           type="button"
           className="btn-secondary-aaa"

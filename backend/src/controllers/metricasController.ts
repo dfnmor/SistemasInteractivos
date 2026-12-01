@@ -1,6 +1,6 @@
 import { Request, Response } from 'express';
 import { PoolClient } from 'pg';
-import { pool, query, fallbackStore } from '../config/db';
+import { pool, query } from '../config/db';
 import { MetricaIntento, ResultadoIntento } from '../models/types';
 
 /**
@@ -10,7 +10,15 @@ import { MetricaIntento, ResultadoIntento } from '../models/types';
  * - Si porcentaje_precision <= 60 -> REINTENTO (0 puntos, sin penalización)
  */
 export const registrarMetricaIntento = async (req: Request, res: Response): Promise<void> => {
-  const { id_perfil, id_ejercicio, porcentaje_precision } = req.body;
+  const { id_perfil, id_ejercicio, porcentaje_precision, clave_cliente, fecha_hora_cliente } = req.body;
+  const uuidValido = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
+  if (clave_cliente !== undefined && (
+    typeof clave_cliente !== 'string' || !uuidValido.test(clave_cliente) ||
+    typeof fecha_hora_cliente !== 'string' || !Number.isFinite(Date.parse(fecha_hora_cliente))
+  )) {
+    res.status(400).json({ error: 'El identificador o la fecha del intento son inválidos' });
+    return;
+  }
 
   if (
     !id_perfil ||
@@ -24,7 +32,7 @@ export const registrarMetricaIntento = async (req: Request, res: Response): Prom
     return;
   }
 
-  const precision = Math.min(100, Math.max(0, Number(porcentaje_precision)));
+  const precision = Math.round(Math.min(100, Math.max(0, Number(porcentaje_precision))) * 100) / 100;
   const aprobado = precision > 60;
   const resultado: ResultadoIntento = aprobado ? 'CORRECTO' : 'REINTENTO';
 
@@ -65,6 +73,47 @@ export const registrarMetricaIntento = async (req: Request, res: Response): Prom
     }
 
     const idCuento = ejercicioRes.rows[0].id_cuento;
+    // Serializa la aprobación, los puntos y la verificación de reenvíos por perfil.
+    const perfilBloqueado = await client.query<{ puntos_acumulados: number }>(
+      'SELECT puntos_acumulados FROM TABLA_PERFIL WHERE id_perfil = $1 FOR UPDATE',
+      [Number(id_perfil)]
+    );
+    if (!perfilBloqueado.rowCount) {
+      await client.query('ROLLBACK');
+      res.status(404).json({ error: 'Perfil no encontrado' });
+      return;
+    }
+    if (clave_cliente) {
+      const previo = await client.query<MetricaIntento>(
+        `SELECT *, fecha_hora AT TIME ZONE current_setting('TimeZone') AS fecha_hora
+         FROM TABLA_METRICA_INTENTO WHERE clave_cliente = $1`,
+        [clave_cliente]
+      );
+      const vueltoAEnviar = previo.rows[0];
+      if (vueltoAEnviar) {
+        if (vueltoAEnviar.id_perfil !== Number(id_perfil) ||
+            vueltoAEnviar.id_ejercicio !== Number(id_ejercicio) ||
+            Number(vueltoAEnviar.porcentaje_precision) !== precision) {
+          await client.query('ROLLBACK');
+          res.status(409).json({ error: 'El identificador corresponde a otro intento' });
+          return;
+        }
+        const progreso = await client.query(
+          "SELECT 1 FROM TABLA_PROGRESO_CUENTO WHERE id_perfil = $1 AND id_cuento = $2 AND estado = 'COMPLETADO'",
+          [Number(id_perfil), idCuento]
+        );
+        await client.query('COMMIT');
+        res.json({
+          source: 'postgresql',
+          data: vueltoAEnviar,
+          id_cuento: idCuento,
+          cuento_completado: Boolean(progreso.rowCount),
+          puntos_acumulados_actualizados: perfilBloqueado.rows[0].puntos_acumulados,
+          retroalimentacion: retroalimentacionDUA,
+        });
+        return;
+      }
+    }
 
     const aprobacionAnterior = await client.query(
       `SELECT 1
@@ -78,13 +127,21 @@ export const registrarMetricaIntento = async (req: Request, res: Response): Prom
       : aprobacionAnterior.rowCount === 0
       ? 25
       : 10;
-    const insertRes = await client.query<MetricaIntento>(
-      `INSERT INTO TABLA_METRICA_INTENTO
-         (id_perfil, id_ejercicio, porcentaje_precision, resultado, puntos_otorgados, fecha_hora)
-       VALUES ($1, $2, $3, $4, $5, CURRENT_TIMESTAMP)
-       RETURNING *`,
-      [Number(id_perfil), Number(id_ejercicio), precision, resultado, puntosOtorgados]
-    );
+    const valores = [Number(id_perfil), Number(id_ejercicio), precision, resultado, puntosOtorgados];
+    const insertRes = clave_cliente
+      ? await client.query<MetricaIntento>(
+          `INSERT INTO TABLA_METRICA_INTENTO
+            (id_perfil, id_ejercicio, porcentaje_precision, resultado, puntos_otorgados, fecha_hora, clave_cliente)
+           VALUES ($1, $2, $3, $4, $5, $6::timestamptz, $7)
+           RETURNING *, fecha_hora AT TIME ZONE current_setting('TimeZone') AS fecha_hora`,
+          [...valores, new Date(fecha_hora_cliente).toISOString(), clave_cliente]
+        )
+      : await client.query<MetricaIntento>(
+          `INSERT INTO TABLA_METRICA_INTENTO
+            (id_perfil, id_ejercicio, porcentaje_precision, resultado, puntos_otorgados, fecha_hora)
+           VALUES ($1, $2, $3, $4, $5, CURRENT_TIMESTAMP) RETURNING *`,
+          valores
+        );
 
     const perfilRes = await client.query(
       `UPDATE TABLA_PERFIL
@@ -153,85 +210,7 @@ export const registrarMetricaIntento = async (req: Request, res: Response): Prom
         console.error('[Métricas] No se pudo revertir la transacción:', rollbackError);
       }
     }
-    const nextId =
-      fallbackStore.metricas.reduce((max, m) => Math.max(max, m.id_intento), 0) + 1;
-    const ejercicio = fallbackStore.ejercicios.find(
-      (e) => e.id_ejercicio === Number(id_ejercicio)
-    );
-    if (!ejercicio) {
-      res.status(404).json({ error: 'Ejercicio no encontrado' });
-      return;
-    }
-    const aprobacionAnterior = fallbackStore.metricas.some(
-      (m) =>
-        m.id_perfil === Number(id_perfil) &&
-        m.id_ejercicio === Number(id_ejercicio) &&
-        m.porcentaje_precision > 60
-    );
-    const puntosOtorgados = !aprobado ? 0 : !aprobacionAnterior ? 25 : 10;
-    const nuevaMetrica: MetricaIntento = {
-      id_intento: nextId,
-      id_perfil: Number(id_perfil),
-      id_ejercicio: Number(id_ejercicio),
-      porcentaje_precision: precision,
-      resultado,
-      puntos_otorgados: puntosOtorgados,
-      fecha_hora: new Date().toISOString(),
-    };
-    fallbackStore.metricas.unshift(nuevaMetrica);
-
-    const perfil = fallbackStore.perfiles.find((p) => p.id_perfil === Number(id_perfil));
-    if (perfil) {
-      perfil.puntos_acumulados += puntosOtorgados;
-    }
-
-    const ejerciciosCuento = fallbackStore.ejercicios.filter(
-      (e) => e.id_cuento === ejercicio.id_cuento
-    );
-    const aprobadosCuento = ejerciciosCuento.filter((e) =>
-      fallbackStore.metricas.some(
-        (m) =>
-          m.id_perfil === Number(id_perfil) &&
-          m.id_ejercicio === e.id_ejercicio &&
-          m.porcentaje_precision > 60
-      )
-    ).length;
-    const cuentoCompletado =
-      ejerciciosCuento.length > 0 && aprobadosCuento === ejerciciosCuento.length;
-    const progreso = fallbackStore.progresos.find(
-      (p) =>
-        p.id_perfil === Number(id_perfil) &&
-        p.id_cuento === ejercicio.id_cuento
-    );
-    if (progreso) {
-      progreso.estado = cuentoCompletado ? 'COMPLETADO' : 'EN_PROGRESO';
-      progreso.puntos_obtenidos += puntosOtorgados;
-      progreso.fecha_completado = cuentoCompletado
-        ? progreso.fecha_completado || new Date().toISOString()
-        : null;
-    } else {
-      fallbackStore.progresos.push({
-        id_progreso:
-          fallbackStore.progresos.reduce(
-            (max, p) => Math.max(max, p.id_progreso),
-            0
-          ) + 1,
-        id_perfil: Number(id_perfil),
-        id_cuento: ejercicio.id_cuento,
-        estado: cuentoCompletado ? 'COMPLETADO' : 'EN_PROGRESO',
-        puntos_obtenidos: puntosOtorgados,
-        fecha_completado: cuentoCompletado ? new Date().toISOString() : null,
-      });
-    }
-
-    res.status(201).json({
-      source: 'in-memory-fallback',
-      data: nuevaMetrica,
-      id_cuento: ejercicio.id_cuento,
-      cuento_completado: cuentoCompletado,
-      puntos_acumulados_actualizados: perfil?.puntos_acumulados ?? puntosOtorgados,
-      retroalimentacion: retroalimentacionDUA,
-    });
+    res.status(503).json({ error: 'El intento se podrá sincronizar cuando PostgreSQL esté disponible.' });
   } finally {
     client?.release();
   }
@@ -255,8 +234,9 @@ export const getEstadisticasPerfil = async (req: Request, res: Response): Promis
 
   try {
     const perfilRes = await query(
-      'SELECT * FROM TABLA_PERFIL WHERE id_perfil = $1',
-      [idPerfil]
+      `SELECT id_perfil, id_tutor, nombre_apodo, fecha_nacimiento, tipo_sordera, nivel_lectura, puntos_acumulados
+       FROM TABLA_PERFIL WHERE id_perfil = $1 AND id_tutor = $2`,
+      [idPerfil, res.locals.idTutor]
     );
 
     if (perfilRes.rowCount === 0) {
@@ -265,7 +245,8 @@ export const getEstadisticasPerfil = async (req: Request, res: Response): Promis
     }
 
     const metricasRes = await query(
-      `SELECT m.*, e.palabra_o_sena, c.titulo AS titulo_cuento, c.tipo AS tipo_cuento
+      `SELECT m.*, m.fecha_hora AT TIME ZONE current_setting('TimeZone') AS fecha_hora,
+              e.palabra_o_sena, c.titulo AS titulo_cuento, c.tipo AS tipo_cuento
        FROM TABLA_METRICA_INTENTO m
        JOIN TABLA_EJERCICIO_CUENTO e ON m.id_ejercicio = e.id_ejercicio
        JOIN TABLA_CUENTO c ON e.id_cuento = c.id_cuento
@@ -332,83 +313,7 @@ export const getEstadisticasPerfil = async (req: Request, res: Response): Promis
         recompensas_canjeadas: canjes,
       },
     });
-  } catch (_err) {
-    const perfil = fallbackStore.perfiles.find((p) => p.id_perfil === idPerfil);
-    if (!perfil) {
-      res.status(404).json({ error: 'Perfil no encontrado' });
-      return;
-    }
-
-    const metricas = fallbackStore.metricas
-      .filter((m) => m.id_perfil === idPerfil)
-      .map((m) => {
-        const ej = fallbackStore.ejercicios.find((e) => e.id_ejercicio === m.id_ejercicio);
-        const cuento = fallbackStore.cuentos.find((c) => c.id_cuento === ej?.id_cuento);
-        return {
-          ...m,
-          palabra_o_sena: ej?.palabra_o_sena || 'Seña',
-          titulo_cuento: cuento?.titulo || 'Cuento',
-          tipo_cuento: cuento?.tipo || 'LSM',
-        };
-      });
-
-    const progresos = fallbackStore.progresos
-      .filter((p) => p.id_perfil === idPerfil)
-      .map((p) => {
-        const cuento = fallbackStore.cuentos.find((c) => c.id_cuento === p.id_cuento);
-        return {
-          ...p,
-          titulo_cuento: cuento?.titulo || 'Cuento',
-          tipo_cuento: cuento?.tipo || 'LSM',
-        };
-      });
-
-    const canjes = fallbackStore.canjes
-      .filter((c) => c.id_perfil === idPerfil)
-      .map((c) => {
-        const rec = fallbackStore.recompensas.find((r) => r.id_recompensa === c.id_recompensa);
-        return {
-          ...c,
-          nombre_recompensa: rec?.nombre || 'Recompensa',
-          icono_url: rec?.icono_url || '⭐',
-          costo_puntos: rec?.costo_puntos || 30,
-        };
-      });
-
-    const cuentosCompletados = progresos.filter((p) => p.estado === 'COMPLETADO').length;
-    const senasAcertadas = metricas.filter(
-      (m) => m.tipo_cuento === 'LSM' && m.resultado === 'CORRECTO'
-    ).length;
-    const palabrasPronunciadas = metricas.filter(
-      (m) => m.tipo_cuento === 'ARTICULACION' && m.resultado === 'CORRECTO'
-    ).length;
-    const precisionPromedio =
-      metricas.length > 0
-        ? Number(
-            (
-              metricas.reduce((acc, m) => acc + Number(m.porcentaje_precision), 0) /
-              metricas.length
-            ).toFixed(1)
-          )
-        : 0;
-
-    res.json({
-      source: 'in-memory-fallback',
-      data: {
-        perfil,
-        resumen: {
-          cuentos_completados: cuentosCompletados,
-          cuentos_en_progreso: progresos.filter((p) => p.estado === 'EN_PROGRESO').length,
-          senas_acertadas: senasAcertadas,
-          palabras_pronunciadas: palabrasPronunciadas,
-          total_intentos: metricas.length,
-          precision_promedio: precisionPromedio,
-          tiempo_uso_estimado_min: Math.max(10, metricas.length * 4 + cuentosCompletados * 8),
-        },
-        progreso_cuentos: progresos,
-        historial_intentos: metricas,
-        recompensas_canjeadas: canjes,
-      },
-    });
+  } catch {
+    res.status(503).json({ error: 'La base de datos no está disponible.' });
   }
 };

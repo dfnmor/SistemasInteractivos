@@ -1,3 +1,4 @@
+import { VideoDidactico, videoArticulacion } from './VideoDidactico';
 import React, { useState, useRef, useEffect, useMemo } from 'react';
 import { FilesetResolver, FaceLandmarker } from '@mediapipe/tasks-vision';
 import { PerfilNino, Cuento, VistaActiva } from '../types/meexuu';
@@ -179,6 +180,7 @@ export const ModuloArticulacionView: React.FC<ModuloArticulacionViewProps> = ({
     aprobada: false,
   };
   const info = infoDe(actual.palabra);
+  const clipArticulacion = videoArticulacion(actual.palabra);
 
   const [lento, setLento] = useState(false);
   const [bocaAbierta, setBocaAbierta] = useState(false);
@@ -713,6 +715,14 @@ export const ModuloArticulacionView: React.FC<ModuloArticulacionViewProps> = ({
           )}
         </div>
       </div>
+
+      {clipArticulacion && (
+        <div className="card-aaa">
+          <h2 className="section-title">Mira cómo se mueve la boca</h2>
+          <VideoDidactico key={clipArticulacion} src={clipArticulacion}
+            titulo={`Demostración de articulación de ${actual.palabra}`} />
+        </div>
+      )}
 
       {/* 4. Tarjeta Espejo AR con cámara y FaceLandmarker (Wireframe 4) */}
       <div

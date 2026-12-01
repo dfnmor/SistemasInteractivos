@@ -51,6 +51,7 @@ CREATE TABLE TABLA_PERFIL (
     fecha_nacimiento DATE NOT NULL,
     tipo_sordera tipo_sordera_enum NOT NULL,
     nivel_lectura nivel_lectura_enum NOT NULL,
+    codigo_acceso_hash CHAR(64),
     puntos_acumulados INT NOT NULL DEFAULT 0 CHECK (puntos_acumulados >= 0)
 );
 
@@ -99,6 +100,7 @@ CREATE TABLE TABLA_PROGRESO_CUENTO (
 
 CREATE TABLE TABLA_METRICA_INTENTO (
     id_intento SERIAL PRIMARY KEY,
+    clave_cliente UUID,
     id_perfil INT NOT NULL REFERENCES TABLA_PERFIL(id_perfil) ON DELETE CASCADE,
     id_ejercicio INT NOT NULL REFERENCES TABLA_EJERCICIO_CUENTO(id_ejercicio) ON DELETE CASCADE,
     porcentaje_precision DECIMAL(5,2) NOT NULL CHECK (porcentaje_precision >= 0.00 AND porcentaje_precision <= 100.00),
@@ -125,10 +127,13 @@ CREATE TABLE TABLA_CANJE_RECOMPENSA (
 -- =============================================================================
 -- 3. ÍNDICES DE RENDIMIENTO (RNF-03)
 -- =============================================================================
+CREATE UNIQUE INDEX idx_tutor_correo_canonico ON TABLA_TUTOR (lower(email));
+CREATE UNIQUE INDEX idx_perfil_codigo_acceso ON TABLA_PERFIL (codigo_acceso_hash);
 CREATE INDEX idx_perfil_tutor ON TABLA_PERFIL(id_tutor);
 CREATE INDEX idx_cuento_filtros ON TABLA_CUENTO(tipo, nivel_lectura, activo);
 CREATE INDEX idx_ejercicio_cuento ON TABLA_EJERCICIO_CUENTO(id_cuento, orden_en_cuento);
 CREATE INDEX idx_progreso_perfil ON TABLA_PROGRESO_CUENTO(id_perfil, estado);
+CREATE UNIQUE INDEX idx_metrica_clave_cliente ON TABLA_METRICA_INTENTO (clave_cliente);
 CREATE INDEX idx_metrica_perfil_fecha ON TABLA_METRICA_INTENTO(id_perfil, fecha_hora DESC);
 CREATE INDEX idx_canje_perfil ON TABLA_CANJE_RECOMPENSA(id_perfil);
 
