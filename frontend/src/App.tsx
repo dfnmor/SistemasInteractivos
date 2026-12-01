@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useState, useCallback, useRef } from 'react';
 import {
   PerfilNino,
   Cuento,
@@ -6,8 +6,6 @@ import {
   VistaActiva,
   ConfiguracionAccesibilidad,
   TipoCuento,
-  TipoSordera,
-  NivelLectura,
 } from './types/meexuu';
 import {
   fetchPerfiles,
@@ -16,14 +14,26 @@ import {
   crearNuevoPerfil,
   enviarMetricaIntento,
   canjearRecompensaApi,
+  cerrarSesion,
+  EVENTO_SESION_VENCIDA,
+  guardarSesion,
+  leerSesion,
+  type Sesion,
 } from './services/api';
-import { InicioPerfilView } from './views/InicioPerfilView';
+import { GestionInfantilView, PortadaInicioView, type DatosPerfilInfantil } from './views/InicioPerfilView';
 import { MenuPrincipalView } from './views/MenuPrincipalView';
 import { CatalogoCuentosView } from './views/CatalogoCuentosView';
-import { PracticaSenaV1View } from './views/PracticaSenaV1View';
 import { ModuloLSMView } from './views/ModuloLSMView';
 import { ModuloArticulacionView } from './views/ModuloArticulacionView';
+import { AccesoView } from './views/AccesoTutorView';
 import { PanelTutorView } from './views/PanelTutorView';
+import { useNavegacionAccesible } from './utils/navegacionAccesible';
+import {
+  guardarCatalogoLocal,
+  guardarResultadoLSM,
+  leerCatalogoLocal,
+  sincronizarResultadosLocales,
+} from './services/practicaLocal';
 
 function resolveVistaFromPathname(pathname: string): VistaActiva {
   if (pathname === '/practica-v1') return 'PRACTICA_V1';
@@ -32,28 +42,55 @@ function resolveVistaFromPathname(pathname: string): VistaActiva {
   if (pathname === '/cuentos') return 'CATALOGO_CUENTOS';
   if (pathname === '/articulacion') return 'MODULO_2_ARTICULACION';
   if (pathname === '/tutor') return 'PANEL_TUTOR';
+  if (pathname === '/ingreso-nino') return 'INGRESO_NINO';
+  if (pathname === '/registro-tutor') return 'REGISTRO_TUTOR';
   return 'INICIO_PERFIL';
 }
 
+const vistasInfantiles: VistaActiva[] = ['MENU_PRINCIPAL', 'CATALOGO_CUENTOS', 'PRACTICA_V2', 'MODULO_2_ARTICULACION'];
+
+function perfilVacio(sesion: Sesion | null): PerfilNino {
+  return {
+    id_perfil: sesion?.rol === 'nino' ? sesion.idPerfil : 0,
+    id_tutor: sesion?.idTutor ?? 0,
+    nombre_apodo: '',
+    fecha_nacimiento: '',
+    tipo_sordera: 'TOTAL',
+    nivel_lectura: 'NO_LECTOR',
+    puntos_acumulados: 0,
+  };
+}
+
 export const App: React.FC = () => {
-  const [vistaActiva, setVistaActiva] = useState<VistaActiva>(() =>
+  const [vistaSolicitada, setVistaActiva] = useState<VistaActiva>(() =>
     resolveVistaFromPathname(window.location.pathname)
   );
-  const [modoDemo, setModoDemo] = useState<boolean>(() =>
-    new URLSearchParams(window.location.search).get('demo') === '1'
-  );
+  const [sesion, setSesion] = useState(leerSesion);
+  const [sesionVencida, setSesionVencida] = useState(false);
+  const esTutor = sesion?.rol === 'tutor';
+  const esNino = sesion?.rol === 'nino';
+  const vistaActiva = esNino && vistaSolicitada !== 'INICIO_PERFIL' && !vistasInfantiles.includes(vistaSolicitada)
+    ? 'MENU_PRINCIPAL' : vistaSolicitada;
+  const shellRef = useRef<HTMLDivElement>(null);
+  const mainRef = useRef<HTMLElement>(null);
+  const vistaAnterior = useRef(vistaActiva);
+  const { barridoActivo, setBarridoActivo } = useNavegacionAccesible(shellRef);
+
+  useEffect(() => {
+    if (vistaAnterior.current === vistaActiva) return;
+    vistaAnterior.current = vistaActiva;
+    mainRef.current?.focus();
+  }, [vistaActiva]);
 
   const [perfiles, setPerfiles] = useState<PerfilNino[]>([]);
-  const [perfilActivo, setPerfilActivo] = useState<PerfilNino>({
-    id_perfil: 1,
-    id_tutor: 1,
-    nombre_apodo: 'Mateo (Sordera Parcial • Lector Inicial)',
-    fecha_nacimiento: '2020-04-15',
-    tipo_sordera: 'PARCIAL',
-    nivel_lectura: 'LECTURA_INICIAL',
-    puntos_acumulados: 90,
-  });
+  const [errorPerfiles, setErrorPerfiles] = useState('');
+  const [perfilActivo, setPerfilActivo] = useState<PerfilNino>(() => perfilVacio(leerSesion()));
+  const perfilActualRef = useRef(perfilActivo.id_perfil);
+  useEffect(() => {
+    perfilActualRef.current = perfilActivo.id_perfil;
+  }, [perfilActivo.id_perfil]);
   const [cuentos, setCuentos] = useState<Cuento[]>([]);
+  const [idPerfilDelCatalogo, setIdPerfilDelCatalogo] = useState<number | null>(null);
   const [recompensas, setRecompensas] = useState<Recompensa[]>([]);
 
   const [ejercicioSeleccionado, setEjercicioSeleccionado] = useState<{
@@ -76,6 +113,8 @@ export const App: React.FC = () => {
     setVistaActiva(vista);
     const defaultPaths: Record<VistaActiva, string> = {
       INICIO_PERFIL: '/',
+      INGRESO_NINO: '/ingreso-nino',
+      REGISTRO_TUTOR: '/registro-tutor',
       MENU_PRINCIPAL: '/menu',
       CATALOGO_CUENTOS: '/cuentos',
       PRACTICA_V1: '/practica-v1',
@@ -90,56 +129,112 @@ export const App: React.FC = () => {
     }
   }, []);
 
-  const handleToggleDemo = useCallback(() => {
-    setModoDemo((prev) => {
-      const next = !prev;
-      const params = new URLSearchParams(window.location.search);
-      if (next) {
-        params.set('demo', '1');
-      } else {
-        params.delete('demo');
-      }
-      const query = params.toString();
-      window.history.replaceState(
-        {},
-        '',
-        `${window.location.pathname}${query ? `?${query}` : ''}`
-      );
-      return next;
-    });
-  }, []);
-
   useEffect(() => {
-    const onPopState = () => {
-      setVistaActiva(resolveVistaFromPathname(window.location.pathname));
-      setModoDemo(
-        new URLSearchParams(window.location.search).get('demo') === '1'
-      );
-    };
+    const onPopState = () => setVistaActiva(resolveVistaFromPathname(window.location.pathname));
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
-  const cargarDatosPerfil = useCallback(async (idPerfil: number) => {
-    const [listaPerfiles, listaCuentos, listaRecompensas] = await Promise.all([
-      fetchPerfiles(),
-      fetchCuentos({ id_perfil: idPerfil }),
-      fetchRecompensas(idPerfil),
-    ]);
+  useEffect(() => {
+    if (esNino && vistaSolicitada !== vistaActiva) {
+      window.history.replaceState({}, '', '/menu');
+      setVistaActiva('MENU_PRINCIPAL');
+    }
+  }, [esNino, vistaActiva, vistaSolicitada]);
 
+  const ultimaCargaPerfil = useRef(0);
+  const cargarDatosPerfil = useCallback(async (idPerfil: number) => {
+    const solicitud = ++ultimaCargaPerfil.current;
+    const limite = AbortSignal.timeout(4500);
+    const datos = navigator.onLine ? await Promise.all([
+      fetchPerfiles(limite),
+      fetchCuentos({ id_perfil: idPerfil }, limite),
+      fetchRecompensas(idPerfil, limite),
+    ]).catch(() => null) : null;
+    const respaldoLocal = datos ? null : leerCatalogoLocal(idPerfil);
+    const listaPerfiles = datos?.[0] ?? respaldoLocal?.perfiles ?? [];
+    const listaCuentos = datos?.[1] ?? respaldoLocal?.cuentos ?? [];
+    const listaRecompensas = datos?.[2] ?? [];
+    if (datos) guardarCatalogoLocal(idPerfil, listaPerfiles, listaCuentos);
+
+    if (solicitud !== ultimaCargaPerfil.current) return;
     setPerfiles(listaPerfiles);
-    const encontrado =
-      listaPerfiles.find((p) => p.id_perfil === idPerfil) || listaPerfiles[0];
+    const encontrado = listaPerfiles.find((p) => p.id_perfil === idPerfil);
     if (encontrado) {
       setPerfilActivo(encontrado);
     }
     setCuentos(listaCuentos);
+    setIdPerfilDelCatalogo(idPerfil);
     setRecompensas(listaRecompensas);
   }, []);
 
+  const limpiarCuenta = useCallback(() => {
+    ultimaCargaPerfil.current++;
+    setPerfiles([]);
+    setCuentos([]);
+    setIdPerfilDelCatalogo(null);
+    setRecompensas([]);
+    setErrorPerfiles('');
+    setEjercicioSeleccionado({ palabra: 'HOLA', idEjercicio: 1, idCuento: 1 });
+  }, []);
+
+  const caducarSesion = useCallback(() => {
+    if (!sesion) return;
+    guardarSesion(null);
+    setSesion(null);
+    setSesionVencida(true);
+    limpiarCuenta();
+    setPerfilActivo(perfilVacio(null));
+    handleNavigate(sesion.rol === 'tutor' ? 'PANEL_TUTOR' : 'INGRESO_NINO');
+  }, [sesion, limpiarCuenta, handleNavigate]);
+
   useEffect(() => {
-    cargarDatosPerfil(perfilActivo.id_perfil);
-  }, [cargarDatosPerfil, perfilActivo.id_perfil]);
+    if (!sesion) return;
+    const temporizador = window.setTimeout(caducarSesion, Math.max(0, sesion.vence - Date.now()));
+    window.addEventListener(EVENTO_SESION_VENCIDA, caducarSesion);
+    return () => {
+      window.clearTimeout(temporizador);
+      window.removeEventListener(EVENTO_SESION_VENCIDA, caducarSesion);
+    };
+  }, [sesion, caducarSesion]);
+
+  useEffect(() => {
+    if (sesion?.rol !== 'tutor') return;
+    const solicitud = ++ultimaCargaPerfil.current;
+    fetchPerfiles(AbortSignal.timeout(4500)).then((lista) => {
+      if (solicitud !== ultimaCargaPerfil.current) return;
+      setPerfiles(lista);
+      if (lista[0]) setPerfilActivo(lista[0]);
+    }).catch((fallo) => {
+      if (solicitud === ultimaCargaPerfil.current) setErrorPerfiles(fallo.message);
+    });
+    return () => { ultimaCargaPerfil.current++; };
+  }, [sesion]);
+
+  useEffect(() => {
+    if (sesion?.rol !== 'nino') return;
+    const { idPerfil } = sesion;
+    let activo = true;
+    const sincronizar = async () => {
+      if (!activo) return;
+      const perfilesActualizados = await sincronizarResultadosLocales(idPerfil);
+      if (activo && perfilesActualizados.has(idPerfil)) await cargarDatosPerfil(idPerfil);
+    };
+    const alConectar = () => {
+      if (!activo) return;
+      void cargarDatosPerfil(idPerfil);
+      void sincronizar();
+    };
+    window.addEventListener('online', alConectar);
+    const temporizador = window.setInterval(() => void sincronizar(), 30_000);
+    alConectar();
+    return () => {
+      activo = false;
+      ultimaCargaPerfil.current++;
+      window.removeEventListener('online', alConectar);
+      window.clearInterval(temporizador);
+    };
+  }, [sesion, cargarDatosPerfil]);
 
   useEffect(() => {
     const rootHtml = document.documentElement;
@@ -157,19 +252,32 @@ export const App: React.FC = () => {
 
   const handleSelectPerfil = (perfil: PerfilNino) => {
     setPerfilActivo(perfil);
-    cargarDatosPerfil(perfil.id_perfil);
   };
 
-  const handleCreatePerfil = async (payload: {
-    nombre_apodo: string;
-    fecha_nacimiento: string;
-    tipo_sordera: TipoSordera;
-    nivel_lectura: NivelLectura;
-  }) => {
+  const handleCreatePerfil = async (payload: DatosPerfilInfantil) => {
     const creado = await crearNuevoPerfil(payload);
     setPerfiles((prev) => [...prev, creado]);
     setPerfilActivo(creado);
-    handleNavigate('MENU_PRINCIPAL', '/menu');
+  };
+
+  const ingresar = (nueva: Sesion) => {
+    limpiarCuenta();
+    guardarSesion(nueva);
+    setSesion(nueva);
+    setPerfilActivo(perfilVacio(nueva));
+    setSesionVencida(false);
+    handleNavigate(nueva.rol === 'tutor' ? 'PANEL_TUTOR'
+      : vistasInfantiles.includes(vistaSolicitada) ? vistaSolicitada : 'MENU_PRINCIPAL');
+  };
+
+  const salir = (destino: 'INICIO_PERFIL' | 'INGRESO_NINO' = 'INICIO_PERFIL') => {
+    if (sesion) void cerrarSesion(sesion.token).catch(() => {});
+    guardarSesion(null);
+    setSesion(null);
+    setSesionVencida(false);
+    limpiarCuenta();
+    setPerfilActivo(perfilVacio(null));
+    handleNavigate(destino);
   };
 
   const handleCanjearRecompensa = async (
@@ -184,27 +292,42 @@ export const App: React.FC = () => {
 
   const handleRegistrarIntento = useCallback(async (
     idEjercicio: number,
-    precision: number
+    precision: number,
+    claveCliente?: string
   ) => {
-    const res = await enviarMetricaIntento({
+    const datos = {
       id_perfil: perfilActivo.id_perfil,
       id_ejercicio: idEjercicio,
       porcentaje_precision: precision,
-    });
-    if (typeof res.puntos_acumulados_actualizados === 'number') {
-      setPerfilActivo((prev) => ({
-        ...prev,
-        puntos_acumulados: res.puntos_acumulados_actualizados!,
-      }));
+    };
+    const res = claveCliente
+      ? await guardarResultadoLSM({
+          ...datos,
+          clave_cliente: claveCliente,
+          fecha_hora_cliente: new Date().toISOString(),
+        })
+      : await enviarMetricaIntento(datos);
+    if (!res) {
+      return {
+        titulo: 'Intento guardado en este dispositivo',
+        mensaje: 'El resultado se sincronizará cuando el servidor esté disponible.',
+        icono: '💾',
+        aviso: 'Intento guardado en este dispositivo. Las estrellas y el progreso se actualizarán al sincronizar.',
+      };
     }
-    try {
-      await cargarDatosPerfil(perfilActivo.id_perfil);
-    } catch (error) {
-      console.error('[App] Error al refrescar datos del perfil:', error);
+    if (typeof res.puntos_acumulados_actualizados === 'number') {
+      const puntos = res.puntos_acumulados_actualizados;
+      setPerfilActivo((prev) =>
+        prev.id_perfil === datos.id_perfil ? { ...prev, puntos_acumulados: puntos } : prev
+      );
+    }
+    if (perfilActualRef.current === datos.id_perfil) {
+      await cargarDatosPerfil(datos.id_perfil);
     }
     return {
       ...res.retroalimentacion,
       cuento_completado: res.cuento_completado,
+      puntos_otorgados: res.data?.puntos_otorgados,
     };
   }, [cargarDatosPerfil, perfilActivo.id_perfil]);
 
@@ -247,20 +370,102 @@ export const App: React.FC = () => {
     }
   };
 
+  const perfilDelTutor = perfiles.find((perfil) => perfil.id_perfil === perfilActivo.id_perfil) ?? perfiles[0];
   const esNoLector = perfilActivo.nivel_lectura === 'NO_LECTOR';
 
-  // /practica-v1 se mantiene sin modificar (versión "antes de DIX09")
-  if (vistaActiva === 'PRACTICA_V1') {
+  const enPanel = esTutor && vistaActiva === 'PANEL_TUTOR';
+  const mostrarPortada = vistaActiva === 'INICIO_PERFIL' || (esTutor && !enPanel) ||
+    (!sesion && vistaActiva === 'PRACTICA_V1');
+
+  if (mostrarPortada) {
+    const continuar = () => {
+      if (esNino) handleNavigate('MENU_PRINCIPAL');
+      else if (esTutor) salir('INGRESO_NINO');
+      else handleNavigate('INGRESO_NINO');
+    };
+
     return (
-      <div className="app-shell">
-        <main role="main">
-          <PracticaSenaV1View
-            perfilActivo={perfilActivo}
-            cuentos={cuentos}
-            senaInicial={ejercicioSeleccionado}
-            onRegistrarIntento={handleRegistrarIntento}
-            onNavigate={handleNavigate}
-          />
+      <div className="app-shell" ref={shellRef} data-barrido={barridoActivo ? 'activo' : undefined}>
+        <div className="wireframe-device-frame">
+          <header className="wireframe-top-bar">
+            <span className="wireframe-brand-title">Señas y Sonrisas</span>
+            <button
+              type="button"
+              className="icon-btn-48"
+              aria-label="Barrido con pulsador"
+              title="Barrido con pulsador"
+              aria-pressed={barridoActivo}
+              onClick={() => setBarridoActivo((activo) => !activo)}
+            >
+              <span aria-hidden="true">↹</span>
+            </button>
+          </header>
+          <main className="wireframe-screen-body" ref={mainRef} tabIndex={-1}>
+            <PortadaInicioView
+              perfil={esNino && perfilActivo.nombre_apodo ? perfilActivo : undefined}
+              onEntrar={continuar}
+            />
+          </main>
+          <nav className="bottom-nav-aaa portada-navegacion" aria-label="Opciones de inicio">
+            {esNino ? (
+              <button type="button" className="bottom-nav-btn" onClick={() => salir()}>
+                <span aria-hidden="true">↪</span>
+                <span>Cerrar sesión</span>
+              </button>
+            ) : (
+              <button type="button" className="bottom-nav-btn" onClick={() => handleNavigate('PANEL_TUTOR')}>
+                <span aria-hidden="true">📈</span>
+                <span>Panel del tutor</span>
+              </button>
+            )}
+          </nav>
+        </div>
+      </div>
+    );
+  }
+
+  if (!sesion || enPanel) {
+    const tipo = vistaActiva === 'PANEL_TUTOR' ? 'tutor'
+      : vistaActiva === 'REGISTRO_TUTOR' ? 'registro' : 'nino';
+    return (
+      <div className="app-shell" ref={shellRef} data-barrido={barridoActivo ? 'activo' : undefined}>
+        <main className="wireframe-screen-body pantalla-cuentas" ref={mainRef} tabIndex={-1}>
+          {sesion?.rol === 'tutor' ? (
+            <>
+              <div className="encabezado-cuenta">
+                <h1 className="section-title">Panel de tutores</h1>
+                <button type="button" className="btn-secondary-aaa" onClick={() => salir()}>Cerrar sesión</button>
+              </div>
+              {errorPerfiles && <p role="alert">{errorPerfiles}</p>}
+              <GestionInfantilView
+                perfiles={perfiles}
+                perfil={perfilDelTutor}
+                onSeleccionar={handleSelectPerfil}
+                onCrear={handleCreatePerfil}
+              />
+              {perfilDelTutor && (
+                <PanelTutorView
+                  key={perfilDelTutor.id_perfil}
+                  token={sesion.token}
+                  onSesionVencida={caducarSesion}
+                  perfilActivo={perfilDelTutor}
+                  onPerfilActualizado={(actualizado) => {
+                    setPerfilActivo((actual) =>
+                      actual.id_perfil === actualizado.id_perfil ? actualizado : actual
+                    );
+                    setPerfiles((prev) => prev.map((perfil) =>
+                      perfil.id_perfil === actualizado.id_perfil ? actualizado : perfil
+                    ));
+                  }}
+                />
+              )}
+            </>
+          ) : (
+            <AccesoView key={tipo} tipo={tipo} onSesion={ingresar} sesionVencida={sesionVencida}
+              onCambiar={(opcion) => handleNavigate(opcion === 'tutor' ? 'PANEL_TUTOR'
+                : opcion === 'registro' ? 'REGISTRO_TUTOR'
+                : opcion === 'nino' ? 'INGRESO_NINO' : 'INICIO_PERFIL')} />
+          )}
         </main>
       </div>
     );
@@ -270,26 +475,31 @@ export const App: React.FC = () => {
     vistaActiva === 'CATALOGO_CUENTOS' ? 'Cuentos LSM' : 'Inicio';
 
   return (
-    <div className="app-shell">
+    <div
+      className="app-shell"
+      ref={shellRef}
+      data-barrido={barridoActivo ? 'activo' : undefined}
+    >
       <div className="wireframe-device-frame">
         {/* ===================================================================
             BARRA SUPERIOR IDÉNTICA A LOS WIREFRAMES 1 Y 2 (p. 9)
             "Señas y Sonrisas (Inicio / Cuentos LSM) | ☆ [puntos] | 🔔 | 🛡"
            =================================================================== */}
         <header className="wireframe-top-bar" role="banner">
-          <div
+          <button
+            type="button"
             className="wireframe-brand"
-            style={{ cursor: 'pointer' }}
-            onClick={() => handleNavigate('INICIO_PERFIL', '/')}
-            title="Cambiar perfil adaptativo"
+            aria-label="Volver a la portada"
+            onClick={() => handleNavigate('INICIO_PERFIL')}
+            title="Volver a la portada"
           >
-            <div>
-              <p className="wireframe-brand-title">Señas y Sonrisas</p>
+            <span>
+              <span className="wireframe-brand-title">Señas y Sonrisas</span>
               {!esNoLector && (
-                <p className="wireframe-brand-sub">{subtituloHeader}</p>
+                <span className="wireframe-brand-sub">{subtituloHeader}</span>
               )}
-            </div>
-          </div>
+            </span>
+          </button>
 
           <div className="wireframe-top-actions">
             <div
@@ -334,6 +544,22 @@ export const App: React.FC = () => {
           </div>
         </header>
 
+        <div className="controles-navegacion-accesible">
+          <button
+            type="button"
+            className="btn-secondary-aaa"
+            aria-pressed={barridoActivo}
+            onClick={() => setBarridoActivo((activo) => !activo)}
+          >
+            ↹ Barrido con pulsador
+          </button>
+          {barridoActivo && (
+            <p className="text-support" role="status">
+              Pulsa Enter o Espacio para activar el control resaltado.
+            </p>
+          )}
+        </div>
+
         {configAccesibilidad.pausaSensorialActiva && (
           <div
             className="sensory-pause-banner"
@@ -357,19 +583,10 @@ export const App: React.FC = () => {
         {/* ===================================================================
             CUERPO DE LA PANTALLA ACTIVA SEGÚN EL WIREFRAME
            =================================================================== */}
-        <main className="wireframe-screen-body" role="main">
-          {vistaActiva === 'INICIO_PERFIL' && (
-            <InicioPerfilView
-              perfiles={perfiles}
-              perfilActivo={perfilActivo}
-              configAccesibilidad={configAccesibilidad}
-              onSelectPerfil={handleSelectPerfil}
-              onCreatePerfil={handleCreatePerfil}
-              onUpdateConfig={handleUpdateConfig}
-              onIrAlMenu={() => handleNavigate('MENU_PRINCIPAL', '/menu')}
-            />
-          )}
-
+        <main className="wireframe-screen-body" ref={mainRef} tabIndex={-1}>
+          {!perfilActivo.nombre_apodo && <p role="status">Cargando tu perfil…</p>}
+          {perfilActivo.nombre_apodo && (
+            <>
           {vistaActiva === 'MENU_PRINCIPAL' && (
             <MenuPrincipalView
               perfilActivo={perfilActivo}
@@ -381,8 +598,9 @@ export const App: React.FC = () => {
 
           {vistaActiva === 'CATALOGO_CUENTOS' && (
             <CatalogoCuentosView
+              key={perfilActivo.id_perfil}
               perfilActivo={perfilActivo}
-              cuentos={cuentos}
+              cuentos={idPerfilDelCatalogo === perfilActivo.id_perfil ? cuentos : []}
               onNavigate={handleNavigate}
               onPracticarEjercicio={handlePracticarEjercicio}
             />
@@ -390,12 +608,11 @@ export const App: React.FC = () => {
 
           {vistaActiva === 'PRACTICA_V2' && (
             <ModuloLSMView
-              key={ejercicioSeleccionado.idEjercicio}
+              key={`${perfilActivo.id_perfil}:${ejercicioSeleccionado.idEjercicio}`}
               perfilActivo={perfilActivo}
               cuentos={cuentos}
               senaInicial={ejercicioSeleccionado}
-              modoDemo={modoDemo}
-              onToggleDemo={handleToggleDemo}
+              pausaSensorialActiva={configAccesibilidad.pausaSensorialActiva}
               onRegistrarIntento={handleRegistrarIntento}
               onCambiarSena={handleCambiarSena}
               onNavigate={handleNavigate}
@@ -408,28 +625,13 @@ export const App: React.FC = () => {
               perfilActivo={perfilActivo}
               cuentos={cuentos}
               palabraInicial={ejercicioSeleccionado}
-              modoDemo={modoDemo}
               onRegistrarIntento={handleRegistrarIntento}
               onCambiarSena={handleCambiarSena}
               onNavigate={handleNavigate}
             />
           )}
 
-          {vistaActiva === 'PANEL_TUTOR' && (
-            <PanelTutorView
-              perfiles={perfiles}
-              perfilActivo={perfilActivo}
-              onSelectPerfil={handleSelectPerfil}
-              onPerfilActualizado={(actualizado) => {
-                setPerfilActivo(actualizado);
-                setPerfiles((prev) =>
-                  prev.map((p) =>
-                    p.id_perfil === actualizado.id_perfil ? actualizado : p
-                  )
-                );
-              }}
-              onNavigate={handleNavigate}
-            />
+            </>
           )}
         </main>
 
@@ -444,11 +646,8 @@ export const App: React.FC = () => {
           <button
             type="button"
             className="bottom-nav-btn"
-            aria-current={
-              vistaActiva === 'INICIO_PERFIL' || vistaActiva === 'MENU_PRINCIPAL'
-                ? 'page'
-                : undefined
-            }
+            aria-label="Inicio"
+            aria-current={vistaActiva === 'MENU_PRINCIPAL' ? 'page' : undefined}
             onClick={() => handleNavigate('MENU_PRINCIPAL', '/menu')}
           >
             <span style={{ fontSize: '1.25rem' }} aria-hidden="true">
@@ -460,6 +659,7 @@ export const App: React.FC = () => {
           <button
             type="button"
             className="bottom-nav-btn"
+            aria-label="Cuentos"
             aria-current={vistaActiva === 'CATALOGO_CUENTOS' ? 'page' : undefined}
             onClick={() => handleNavigate('CATALOGO_CUENTOS', '/cuentos')}
           >
@@ -472,6 +672,7 @@ export const App: React.FC = () => {
           <button
             type="button"
             className="bottom-nav-btn"
+            aria-label="Práctica"
             aria-current={
               vistaActiva === 'PRACTICA_V2' ||
               vistaActiva === 'MODULO_2_ARTICULACION'
@@ -486,16 +687,9 @@ export const App: React.FC = () => {
             <span>{esNoLector ? '' : 'Práctica'}</span>
           </button>
 
-          <button
-            type="button"
-            className="bottom-nav-btn"
-            aria-current={vistaActiva === 'PANEL_TUTOR' ? 'page' : undefined}
-            onClick={() => handleNavigate('PANEL_TUTOR', '/tutor')}
-          >
-            <span style={{ fontSize: '1.25rem' }} aria-hidden="true">
-              📈
-            </span>
-            <span>{esNoLector ? '' : 'Progreso'}</span>
+          <button type="button" className="bottom-nav-btn" aria-label="Cerrar sesión" onClick={() => salir()}>
+            <span style={{ fontSize: '1.25rem' }} aria-hidden="true">↪</span>
+            <span>Cerrar sesión</span>
           </button>
         </nav>
       </div>

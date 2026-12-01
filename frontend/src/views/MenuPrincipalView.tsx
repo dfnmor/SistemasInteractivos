@@ -347,22 +347,6 @@ export const MenuPrincipalView: React.FC<MenuPrincipalViewProps> = ({
             <span aria-hidden="true">🏆 </span>
             {esNoLector ? 'Trofeos' : 'Mis Trofeos Ganados'}
           </h2>
-          {!esNoLector && (
-            <button
-              type="button"
-              onClick={() => onNavigate('PANEL_TUTOR', '/tutor')}
-              style={{
-                minHeight: '48px',
-                padding: '4px 10px',
-                backgroundColor: 'transparent',
-                color: '#0052A3',
-                fontSize: '0.84rem',
-                fontWeight: 700,
-              }}
-            >
-              Ver todos →
-            </button>
-          )}
         </div>
 
         {estadoCanje && (
@@ -453,59 +437,6 @@ export const MenuPrincipalView: React.FC<MenuPrincipalViewProps> = ({
         </div>
       </div>
 
-      {/* 6. Zona Protegida: Modo Padres y Terapeutas (Wireframe 1) */}
-      <div
-        className="card-aaa"
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: '12px',
-          backgroundColor: 'var(--bg-surface-soft)',
-        }}
-      >
-        <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-          <div
-            aria-hidden="true"
-            style={{
-              width: '44px',
-              height: '44px',
-              borderRadius: '50%',
-              backgroundColor: '#DCFCE7',
-              color: '#047857',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              fontSize: '1.25rem',
-              flexShrink: 0,
-            }}
-          >
-            🛡
-          </div>
-          <div>
-            <p
-              className="text-support"
-              style={{
-                fontWeight: 700,
-                fontSize: '0.74rem',
-                letterSpacing: '0.04em',
-              }}
-            >
-              ZONA PROTEGIDA
-            </p>
-            <p style={{ margin: 0, fontWeight: 700, fontSize: '0.96rem' }}>
-              Modo Padres y Terapeutas
-            </p>
-          </div>
-        </div>
-        <button
-          type="button"
-          className="btn-secondary-aaa"
-          onClick={() => onNavigate('PANEL_TUTOR', '/tutor')}
-        >
-          Entrar
-        </button>
-      </div>
     </section>
   );
 };

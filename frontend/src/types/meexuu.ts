@@ -6,6 +6,8 @@ export type ResultadoIntento = 'CORRECTO' | 'REINTENTO';
 
 export type VistaActiva =
   | 'INICIO_PERFIL'
+  | 'INGRESO_NINO'
+  | 'REGISTRO_TUTOR'
   | 'MENU_PRINCIPAL'
   | 'CATALOGO_CUENTOS'
   | 'PRACTICA_V1'

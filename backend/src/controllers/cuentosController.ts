@@ -1,5 +1,5 @@
 import { Request, Response } from 'express';
-import { query, fallbackStore } from '../config/db';
+import { query } from '../config/db';
 import { Cuento, EjercicioCuento, EstadoProgreso } from '../models/types';
 
 const IMAGEN_SENA_POR_PALABRA: Readonly<Record<string, string>> = {
@@ -111,68 +111,8 @@ export const getCuentos = async (req: Request, res: Response): Promise<void> => 
       total: data.length,
       data,
     });
-  } catch (_err) {
-    let cuentos = fallbackStore.cuentos.filter((c) => c.activo);
-
-    if (tipo) {
-      cuentos = cuentos.filter((c) => c.tipo === String(tipo).toUpperCase());
-    }
-    if (nivel_lectura) {
-      cuentos = cuentos.filter((c) => c.nivel_lectura === String(nivel_lectura).toUpperCase());
-    }
-
-    const data = cuentos
-      .sort((a, b) => a.orden_dificultad - b.orden_dificultad)
-      .map((cuento) => {
-        const ejercicios = fallbackStore.ejercicios
-          .filter((e) => e.id_cuento === cuento.id_cuento)
-          .sort((a, b) => a.orden_en_cuento - b.orden_en_cuento)
-          .map((ejercicio) => {
-            const aprobada = Boolean(
-              id_perfil &&
-                fallbackStore.metricas.some(
-                  (metrica) =>
-                    metrica.id_perfil === Number(id_perfil) &&
-                    metrica.id_ejercicio === ejercicio.id_ejercicio &&
-                    metrica.porcentaje_precision > 60
-                )
-            );
-            return {
-              ...asociarImagenSena(ejercicio),
-              aprobada,
-            };
-          });
-
-        const prog = id_perfil
-          ? fallbackStore.progresos.find(
-              (p) => p.id_perfil === Number(id_perfil) && p.id_cuento === cuento.id_cuento
-            )
-          : null;
-        const aprobadasTodas =
-          ejercicios.length > 0 && ejercicios.every((ejercicio) => ejercicio.aprobada);
-
-        return {
-          ...cuento,
-          ejercicios,
-          progreso_usuario: aprobadasTodas
-            ? {
-                estado: 'COMPLETADO' as EstadoProgreso,
-                puntos_obtenidos: prog?.puntos_obtenidos ?? 0,
-              }
-            : prog || ejercicios.some((ejercicio) => ejercicio.aprobada)
-            ? {
-                estado: 'EN_PROGRESO' as EstadoProgreso,
-                puntos_obtenidos: prog?.puntos_obtenidos ?? 0,
-              }
-            : null,
-        };
-      });
-
-    res.json({
-      source: 'in-memory-fallback',
-      total: data.length,
-      data,
-    });
+  } catch {
+    res.status(503).json({ error: 'La base de datos no está disponible.' });
   }
 };
 
@@ -210,25 +150,8 @@ export const getCuentoById = async (req: Request, res: Response): Promise<void> 
         ejercicios: ejerciciosRes.rows.map(asociarImagenSena),
       },
     });
-  } catch (_err) {
-    const cuento = fallbackStore.cuentos.find((c) => c.id_cuento === idCuento);
-    if (!cuento) {
-      res.status(404).json({ error: 'Cuento no encontrado' });
-      return;
-    }
-
-    const ejercicios = fallbackStore.ejercicios
-      .filter((e) => e.id_cuento === idCuento)
-      .sort((a, b) => a.orden_en_cuento - b.orden_en_cuento)
-      .map(asociarImagenSena);
-
-    res.json({
-      source: 'in-memory-fallback',
-      data: {
-        ...cuento,
-        ejercicios,
-      },
-    });
+  } catch {
+    res.status(503).json({ error: 'La base de datos no está disponible.' });
   }
 };
 
@@ -314,65 +237,7 @@ export const registrarProgresoCuento = async (req: Request, res: Response): Prom
       message: 'Progreso del cuento actualizado y puntos otorgados',
       data: progresoRes.rows[0],
     });
-  } catch (_err) {
-    if (estadoValido === 'COMPLETADO') {
-      const ejercicios = fallbackStore.ejercicios.filter(
-        (ejercicio) => ejercicio.id_cuento === idCuento
-      );
-      const todasAprobadas =
-        ejercicios.length > 0 &&
-        ejercicios.every((ejercicio) =>
-          fallbackStore.metricas.some(
-            (metrica) =>
-              metrica.id_perfil === Number(id_perfil) &&
-              metrica.id_ejercicio === ejercicio.id_ejercicio &&
-              metrica.porcentaje_precision > 60
-          )
-        );
-      if (!todasAprobadas) {
-        res.status(409).json({
-          error: 'El cuento solo se completa al aprobar todas sus señas con más de 60%',
-        });
-        return;
-      }
-    }
-
-    const existing = fallbackStore.progresos.find(
-      (p) => p.id_perfil === Number(id_perfil) && p.id_cuento === idCuento
-    );
-    const puntosOtorgados =
-      estadoValido === 'COMPLETADO' && existing?.estado === 'COMPLETADO'
-        ? 0
-        : puntos;
-
-    const now = estadoValido === 'COMPLETADO' ? new Date().toISOString() : null;
-
-    if (existing) {
-      existing.estado = estadoValido;
-      existing.puntos_obtenidos = Math.max(existing.puntos_obtenidos, puntosOtorgados);
-      existing.fecha_completado = now || existing.fecha_completado;
-    } else {
-      const nextId =
-        fallbackStore.progresos.reduce((max, p) => Math.max(max, p.id_progreso), 0) + 1;
-      fallbackStore.progresos.push({
-        id_progreso: nextId,
-        id_perfil: Number(id_perfil),
-        id_cuento: idCuento,
-        estado: estadoValido,
-        puntos_obtenidos: puntosOtorgados,
-        fecha_completado: now,
-      });
-    }
-
-    const perfil = fallbackStore.perfiles.find((p) => p.id_perfil === Number(id_perfil));
-    if (perfil && puntosOtorgados > 0 && estadoValido === 'COMPLETADO') {
-      perfil.puntos_acumulados += puntosOtorgados;
-    }
-
-    res.status(201).json({
-      source: 'in-memory-fallback',
-      message: 'Progreso del cuento actualizado y puntos otorgados',
-      data: existing || fallbackStore.progresos[fallbackStore.progresos.length - 1],
-    });
+  } catch {
+    res.status(503).json({ error: 'La base de datos no está disponible.' });
   }
 };

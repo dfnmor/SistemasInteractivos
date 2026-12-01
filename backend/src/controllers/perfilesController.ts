@@ -1,5 +1,5 @@
 import { Request, Response } from 'express';
-import { query, fallbackStore } from '../config/db';
+import { query } from '../config/db';
 import { PerfilNino, TipoSordera, NivelLectura } from '../models/types';
 
 const TIPOS_SORDERA_VALIDOS: TipoSordera[] = ['TOTAL', 'PARCIAL'];
@@ -12,50 +12,20 @@ const NIVELES_LECTURA_VALIDOS: NivelLectura[] = [
 /**
  * CU-01 / CU-02: Listar todos los perfiles adaptativos de niños registrados
  */
-export const getPerfiles = async (req: Request, res: Response): Promise<void> => {
-  const { id_tutor } = req.query;
-
+export const getPerfiles = async (_req: Request, res: Response): Promise<void> => {
+  const sesion = res.locals.sesion;
   try {
-    let sql = `
-      SELECT p.id_perfil, p.id_tutor, p.nombre_apodo, p.fecha_nacimiento,
-             p.tipo_sordera, p.nivel_lectura, p.puntos_acumulados,
-             t.nombre AS nombre_tutor, t.email AS email_tutor
-      FROM TABLA_PERFIL p
-      LEFT JOIN TABLA_TUTOR t ON p.id_tutor = t.id_tutor
-    `;
-    const params: unknown[] = [];
-
-    if (id_tutor) {
-      sql += ' WHERE p.id_tutor = $1';
-      params.push(Number(id_tutor));
-    }
-
-    sql += ' ORDER BY p.id_perfil ASC';
-
-    const result = await query(sql, params);
-    res.json({
-      source: 'postgresql',
-      total: result.rowCount,
-      data: result.rows,
-    });
-  } catch (_err) {
-    let perfiles = [...fallbackStore.perfiles];
-    if (id_tutor) {
-      perfiles = perfiles.filter((p) => p.id_tutor === Number(id_tutor));
-    }
-    const enriched = perfiles.map((p) => {
-      const tutor = fallbackStore.tutores.find((t) => t.id_tutor === p.id_tutor);
-      return {
-        ...p,
-        nombre_tutor: tutor?.nombre || 'Tutor Principal',
-        email_tutor: tutor?.email || 'tutor@meexuu.org',
-      };
-    });
-    res.json({
-      source: 'in-memory-fallback',
-      total: enriched.length,
-      data: enriched,
-    });
+    const result = await query(
+      `SELECT id_perfil, id_tutor, nombre_apodo, fecha_nacimiento,
+              tipo_sordera, nivel_lectura, puntos_acumulados
+       FROM TABLA_PERFIL
+       WHERE id_tutor = $1 AND ($2::int IS NULL OR id_perfil = $2)
+       ORDER BY id_perfil`,
+      [sesion.idTutor, sesion.rol === 'nino' ? sesion.idPerfil : null]
+    );
+    res.json({ source: 'postgresql', total: result.rowCount, data: result.rows });
+  } catch {
+    res.status(503).json({ error: 'La base de datos no está disponible.' });
   }
 };
 
@@ -74,8 +44,8 @@ export const getPerfilById = async (req: Request, res: Response): Promise<void> 
     const perfilRes = await query<PerfilNino>(
       `SELECT id_perfil, id_tutor, nombre_apodo, fecha_nacimiento,
               tipo_sordera, nivel_lectura, puntos_acumulados
-       FROM TABLA_PERFIL WHERE id_perfil = $1`,
-      [idPerfil]
+       FROM TABLA_PERFIL WHERE id_perfil = $1 AND id_tutor = $2`,
+      [idPerfil, res.locals.idTutor]
     );
 
     if (perfilRes.rowCount === 0) {
@@ -109,44 +79,8 @@ export const getPerfilById = async (req: Request, res: Response): Promise<void> 
         recompensas_canjeadas: canjesRes.rows,
       },
     });
-  } catch (_err) {
-    const perfil = fallbackStore.perfiles.find((p) => p.id_perfil === idPerfil);
-    if (!perfil) {
-      res.status(404).json({ error: 'Perfil infantil no encontrado' });
-      return;
-    }
-
-    const progreso_cuentos = fallbackStore.progresos
-      .filter((pr) => pr.id_perfil === idPerfil)
-      .map((pr) => {
-        const cuento = fallbackStore.cuentos.find((c) => c.id_cuento === pr.id_cuento);
-        return {
-          ...pr,
-          titulo_cuento: cuento?.titulo,
-          tipo_cuento: cuento?.tipo,
-        };
-      });
-
-    const recompensas_canjeadas = fallbackStore.canjes
-      .filter((c) => c.id_perfil === idPerfil)
-      .map((c) => {
-        const rec = fallbackStore.recompensas.find((r) => r.id_recompensa === c.id_recompensa);
-        return {
-          ...c,
-          nombre_recompensa: rec?.nombre,
-          icono_url: rec?.icono_url,
-          costo_puntos: rec?.costo_puntos,
-        };
-      });
-
-    res.json({
-      source: 'in-memory-fallback',
-      data: {
-        ...perfil,
-        progreso_cuentos,
-        recompensas_canjeadas,
-      },
-    });
+  } catch {
+    res.status(503).json({ error: 'La base de datos no está disponible.' });
   }
 };
 
@@ -155,17 +89,23 @@ export const getPerfilById = async (req: Request, res: Response): Promise<void> 
  */
 export const createPerfil = async (req: Request, res: Response): Promise<void> => {
   const {
-    id_tutor = 1,
     nombre_apodo,
-    fecha_nacimiento = '2020-05-10',
+    fecha_nacimiento,
     tipo_sordera,
     nivel_lectura,
   } = req.body;
 
-  if (!nombre_apodo || !tipo_sordera || !nivel_lectura) {
+  if (typeof nombre_apodo !== 'string' || !nombre_apodo.trim() || nombre_apodo.trim().length > 100 ||
+      typeof fecha_nacimiento !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(fecha_nacimiento)) {
     res.status(400).json({
-      error: 'Faltan campos requeridos: nombre_apodo, tipo_sordera y nivel_lectura son obligatorios.',
+      error: 'Escribe un nombre de hasta 100 caracteres y una fecha de nacimiento válida.',
     });
+    return;
+  }
+
+  const nacimiento = new Date(`${fecha_nacimiento}T00:00:00.000Z`);
+  if (Number.isNaN(nacimiento.getTime()) || nacimiento.toISOString().slice(0, 10) !== fecha_nacimiento) {
+    res.status(400).json({ error: 'La fecha de nacimiento no es válida.' });
     return;
   }
 
@@ -187,8 +127,9 @@ export const createPerfil = async (req: Request, res: Response): Promise<void> =
     const result = await query<PerfilNino>(
       `INSERT INTO TABLA_PERFIL (id_tutor, nombre_apodo, fecha_nacimiento, tipo_sordera, nivel_lectura, puntos_acumulados)
        VALUES ($1, $2, $3, $4, $5, 0)
-       RETURNING *`,
-      [Number(id_tutor), String(nombre_apodo).trim(), fecha_nacimiento, tipo_sordera, nivel_lectura]
+       RETURNING id_perfil, id_tutor, nombre_apodo, fecha_nacimiento,
+                 tipo_sordera, nivel_lectura, puntos_acumulados`,
+      [res.locals.idTutor, nombre_apodo.trim(), fecha_nacimiento, tipo_sordera, nivel_lectura]
     );
 
     res.status(201).json({
@@ -196,25 +137,8 @@ export const createPerfil = async (req: Request, res: Response): Promise<void> =
       message: 'Perfil adaptativo creado exitosamente',
       data: result.rows[0],
     });
-  } catch (_err) {
-    const nextId =
-      fallbackStore.perfiles.reduce((max, p) => Math.max(max, p.id_perfil), 0) + 1;
-    const nuevoPerfil: PerfilNino = {
-      id_perfil: nextId,
-      id_tutor: Number(id_tutor),
-      nombre_apodo: String(nombre_apodo).trim(),
-      fecha_nacimiento,
-      tipo_sordera,
-      nivel_lectura,
-      puntos_acumulados: 0,
-    };
-    fallbackStore.perfiles.push(nuevoPerfil);
-
-    res.status(201).json({
-      source: 'in-memory-fallback',
-      message: 'Perfil adaptativo creado exitosamente',
-      data: nuevoPerfil,
-    });
+  } catch {
+    res.status(503).json({ error: 'La base de datos no está disponible.' });
   }
 };
 
@@ -248,9 +172,10 @@ export const updatePerfil = async (req: Request, res: Response): Promise<void> =
        SET nombre_apodo = COALESCE($1, nombre_apodo),
            tipo_sordera = COALESCE($2, tipo_sordera),
            nivel_lectura = COALESCE($3, nivel_lectura)
-       WHERE id_perfil = $4
-       RETURNING *`,
-      [nombre_apodo || null, tipo_sordera || null, nivel_lectura || null, idPerfil]
+       WHERE id_perfil = $4 AND id_tutor = $5
+       RETURNING id_perfil, id_tutor, nombre_apodo, fecha_nacimiento,
+                 tipo_sordera, nivel_lectura, puntos_acumulados`,
+      [nombre_apodo || null, tipo_sordera || null, nivel_lectura || null, idPerfil, res.locals.idTutor]
     );
 
     if (result.rowCount === 0) {
@@ -263,22 +188,8 @@ export const updatePerfil = async (req: Request, res: Response): Promise<void> =
       message: 'Perfil adaptativo actualizado correctamente',
       data: result.rows[0],
     });
-  } catch (_err) {
-    const perfil = fallbackStore.perfiles.find((p) => p.id_perfil === idPerfil);
-    if (!perfil) {
-      res.status(404).json({ error: 'Perfil no encontrado' });
-      return;
-    }
-
-    if (nombre_apodo) perfil.nombre_apodo = nombre_apodo;
-    if (tipo_sordera) perfil.tipo_sordera = tipo_sordera;
-    if (nivel_lectura) perfil.nivel_lectura = nivel_lectura;
-
-    res.json({
-      source: 'in-memory-fallback',
-      message: 'Perfil adaptativo actualizado correctamente',
-      data: perfil,
-    });
+  } catch {
+    res.status(503).json({ error: 'La base de datos no está disponible.' });
   }
 };
 
@@ -288,11 +199,12 @@ export const updatePerfil = async (req: Request, res: Response): Promise<void> =
 export const getTutores = async (_req: Request, res: Response): Promise<void> => {
   try {
     const result = await query(
-      'SELECT id_tutor, nombre, email, fecha_registro FROM TABLA_TUTOR ORDER BY id_tutor ASC'
+      'SELECT id_tutor, nombre, email, fecha_registro FROM TABLA_TUTOR WHERE id_tutor = $1',
+      [res.locals.idTutor]
     );
     res.json({ source: 'postgresql', data: result.rows });
-  } catch (_err) {
-    res.json({ source: 'in-memory-fallback', data: fallbackStore.tutores });
+  } catch {
+    res.status(503).json({ error: 'La base de datos no está disponible.' });
   }
 };
 

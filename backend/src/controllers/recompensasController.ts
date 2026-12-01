@@ -1,5 +1,5 @@
 import { Request, Response } from 'express';
-import { query, fallbackStore } from '../config/db';
+import { query } from '../config/db';
 import { Recompensa } from '../models/types';
 
 /**
@@ -31,24 +31,8 @@ export const getRecompensas = async (req: Request, res: Response): Promise<void>
       source: 'postgresql',
       data,
     });
-  } catch (_err) {
-    const canjeadasIds = new Set<number>(
-      id_perfil
-        ? fallbackStore.canjes
-            .filter((c) => c.id_perfil === Number(id_perfil))
-            .map((c) => c.id_recompensa)
-        : []
-    );
-
-    const data = fallbackStore.recompensas.map((r) => ({
-      ...r,
-      desbloqueada: canjeadasIds.has(r.id_recompensa),
-    }));
-
-    res.json({
-      source: 'in-memory-fallback',
-      data,
-    });
+  } catch {
+    res.status(503).json({ error: 'La base de datos no está disponible.' });
   }
 };
 
@@ -128,52 +112,8 @@ export const canjearRecompensa = async (req: Request, res: Response): Promise<vo
       puntos_acumulados_actualizados: nuevoSaldo,
       data: canjeRes.rows[0],
     });
-  } catch (_err) {
-    const perfil = fallbackStore.perfiles.find((p) => p.id_perfil === perfilId);
-    const recompensa = fallbackStore.recompensas.find(
-      (r) => r.id_recompensa === recompensaId
-    );
-
-    if (!perfil || !recompensa) {
-      res.status(404).json({ error: 'Perfil o recompensa no encontrados' });
-      return;
-    }
-
-    const yaCanjeada = fallbackStore.canjes.some(
-      (c) => c.id_perfil === perfilId && c.id_recompensa === recompensaId
-    );
-    if (yaCanjeada) {
-      res.status(400).json({ error: '¡Ya tienes este trofeo en tu colección!' });
-      return;
-    }
-
-    if (perfil.puntos_acumulados < recompensa.costo_puntos) {
-      const faltantes = recompensa.costo_puntos - perfil.puntos_acumulados;
-      res.status(400).json({
-        error: `¡Te faltan ${faltantes} estrellas para desbloquear "${recompensa.nombre}"! Practica un ejercicio más.`,
-        puntos_actuales: perfil.puntos_acumulados,
-        costo_recompensa: recompensa.costo_puntos,
-      });
-      return;
-    }
-
-    perfil.puntos_acumulados -= recompensa.costo_puntos;
-    const nextId =
-      fallbackStore.canjes.reduce((max, c) => Math.max(max, c.id_canje), 0) + 1;
-    const nuevoCanje = {
-      id_canje: nextId,
-      id_perfil: perfilId,
-      id_recompensa: recompensaId,
-      fecha_canje: new Date().toISOString(),
-    };
-    fallbackStore.canjes.push(nuevoCanje);
-
-    res.status(201).json({
-      source: 'in-memory-fallback',
-      message: `¡Felicidades! Desbloqueaste "${recompensa.nombre}" ${recompensa.icono_url}`,
-      puntos_acumulados_actualizados: perfil.puntos_acumulados,
-      data: nuevoCanje,
-    });
+  } catch {
+    res.status(503).json({ error: 'La base de datos no está disponible.' });
   }
 };
 

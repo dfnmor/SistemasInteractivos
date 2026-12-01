@@ -9,8 +9,9 @@ import type { NormalizedLandmark } from '@mediapipe/tasks-vision';
 export interface ReglaSenaLSM {
   palabra: string;
   categoria: string;
-  wikisignsUrl: string;
-  youtubeId: string;
+  fuenteUrl: string;
+  youtubeId?: string;
+  videoMp4?: string;
   instruccionCorta: string;
   pasos: string[];
   /**
@@ -38,7 +39,7 @@ export const CATALOGO_SENAS_WIKISIGNS: Record<string, ReglaSenaLSM> = {
   HOLA: {
     palabra: 'HOLA',
     categoria: 'SALUDO',
-    wikisignsUrl: 'https://www.wikisigns.org/es/lsm/hola',
+    fuenteUrl: 'https://www.wikisigns.org/es/lsm/hola',
     youtubeId: 'q51NPnFAmgA',
     instruccionCorta:
       'Estira SOLO índice, medio (juntos) y pulgar. Dobla anular y meñique hacia la palma.',
@@ -59,8 +60,8 @@ export const CATALOGO_SENAS_WIKISIGNS: Record<string, ReglaSenaLSM> = {
   LUNA: {
     palabra: 'LUNA',
     categoria: 'NATURALEZA',
-    wikisignsUrl: 'https://www.wikisigns.org/es/lsm/Luna%20de%20Miel',
-    youtubeId: 'GSQGr1qD8vI',
+    fuenteUrl: 'https://aulex.org/lsm/?busca=luna',
+    videoMp4: 'https://aulex.org/lsm/video/luna.mp4',
     instruccionCorta:
       'Estira SOLO el pulgar y el índice formando una L (media luna). Cierra medio, anular y meñique.',
     pasos: [
@@ -79,7 +80,7 @@ export const CATALOGO_SENAS_WIKISIGNS: Record<string, ReglaSenaLSM> = {
   CONEJO: {
     palabra: 'CONEJO',
     categoria: 'ANIMAL',
-    wikisignsUrl: 'https://www.wikisigns.org/es/lsm/conejo',
+    fuenteUrl: 'https://www.wikisigns.org/es/lsm/conejo',
     youtubeId: 'd-zlDTSgek4',
     instruccionCorta:
       'Levanta SOLO índice y medio como orejitas. Guarda pulgar, anular y meñique.',
@@ -99,7 +100,7 @@ export const CATALOGO_SENAS_WIKISIGNS: Record<string, ReglaSenaLSM> = {
   MAMÁ: {
     palabra: 'MAMÁ',
     categoria: 'FAMILIA',
-    wikisignsUrl: 'https://www.wikisigns.org/es/lsm/mam%C3%A1',
+    fuenteUrl: 'https://www.wikisigns.org/es/lsm/mam%C3%A1',
     youtubeId: 'vhhmntwwyUU',
     instruccionCorta:
       'Estira 3 dedos juntos (índice, medio y anular — letra M) y dobla meñique y pulgar.',
@@ -120,7 +121,7 @@ export const CATALOGO_SENAS_WIKISIGNS: Record<string, ReglaSenaLSM> = {
   PAPÁ: {
     palabra: 'PAPÁ',
     categoria: 'FAMILIA',
-    wikisignsUrl: 'https://www.wikisigns.org/es/lsm/pap%C3%A1',
+    fuenteUrl: 'https://www.wikisigns.org/es/lsm/pap%C3%A1',
     youtubeId: 'U73KZTHs5TU',
     instruccionCorta:
       'Abre índice y medio bien separados en V (letra P) y dobla anular y meñique.',
@@ -141,7 +142,7 @@ export const CATALOGO_SENAS_WIKISIGNS: Record<string, ReglaSenaLSM> = {
   ADIÓS: {
     palabra: 'ADIÓS',
     categoria: 'DESPEDIDA',
-    wikisignsUrl: 'https://www.wikisigns.org/es/lsm/adi%C3%B3s',
+    fuenteUrl: 'https://www.wikisigns.org/es/lsm/adi%C3%B3s',
     youtubeId: '4daW7-o4vBg',
     instruccionCorta:
       'Abre los 5 dedos de tu mano y muévela de un lado a otro saludando.',
@@ -161,7 +162,7 @@ export const CATALOGO_SENAS_WIKISIGNS: Record<string, ReglaSenaLSM> = {
   GATO: {
     palabra: 'GATO',
     categoria: 'ANIMAL',
-    wikisignsUrl: 'https://www.wikisigns.org/es/lsm/gato',
+    fuenteUrl: 'https://www.wikisigns.org/es/lsm/gato',
     youtubeId: '7_hUckVK_W0',
     instruccionCorta:
       'Une las puntas de índice y pulgar (pinza F) y estira medio, anular y meñique.',
@@ -182,7 +183,7 @@ export const CATALOGO_SENAS_WIKISIGNS: Record<string, ReglaSenaLSM> = {
   CASA: {
     palabra: 'CASA',
     categoria: 'HOGAR',
-    wikisignsUrl: 'https://www.wikisigns.org/es/lsm/casa',
+    fuenteUrl: 'https://www.wikisigns.org/es/lsm/casa',
     youtubeId: 'QwSIl0vO2zg',
     instruccionCorta:
       'Coloca AMBAS manos frente a la cámara e inclínalas uniendo las puntas como un techo.',
@@ -202,7 +203,7 @@ export const CATALOGO_SENAS_WIKISIGNS: Record<string, ReglaSenaLSM> = {
   AMIGO: {
     palabra: 'AMIGO',
     categoria: 'VALORES',
-    wikisignsUrl: 'https://www.wikisigns.org/es/lsm/Amigo',
+    fuenteUrl: 'https://www.wikisigns.org/es/lsm/Amigo',
     youtubeId: 'APW6yD3mPCw',
     instruccionCorta:
       'Estira SOLO el dedo índice (dobla medio, anular y meñique) para enganchar los índices.',
@@ -222,8 +223,8 @@ export const CATALOGO_SENAS_WIKISIGNS: Record<string, ReglaSenaLSM> = {
   ÁRBOL: {
     palabra: 'ÁRBOL',
     categoria: 'NATURALEZA',
-    wikisignsUrl: 'https://www.wikisigns.org/es/lsm/%C3%81rbol%20de%20navidad',
-    youtubeId: 'DVXgYnUOXfQ',
+    fuenteUrl: 'https://aulex.org/lsm/?busca=arbol',
+    videoMp4: 'https://aulex.org/lsm/video/arbol.mp4',
     instruccionCorta:
       'Abre los 5 dedos bien separados hacia arriba y mueve la mano como las ramas de un árbol.',
     pasos: [
@@ -243,8 +244,8 @@ export const CATALOGO_SENAS_WIKISIGNS: Record<string, ReglaSenaLSM> = {
   PERRO: {
     palabra: 'PERRO',
     categoria: 'ANIMAL',
-    wikisignsUrl: 'https://www.wikisigns.org/es/lsm/perro',
-    youtubeId: 'kx1XmiJAHnU',
+    fuenteUrl: 'https://aulex.org/lsm/?busca=perro',
+    videoMp4: 'https://aulex.org/lsm/video/perro.mp4',
     instruccionCorta:
       'Une pulgar y dedo medio mientras mantienes anular y meñique doblados.',
     pasos: [
@@ -263,8 +264,8 @@ export const CATALOGO_SENAS_WIKISIGNS: Record<string, ReglaSenaLSM> = {
   PELOTA: {
     palabra: 'PELOTA',
     categoria: 'JUEGO',
-    wikisignsUrl: 'https://www.wikisigns.org/es/lsm/casa',
-    youtubeId: 'QwSIl0vO2zg',
+    fuenteUrl: 'https://aulex.org/lsm/?busca=pelota',
+    videoMp4: 'https://aulex.org/lsm/video/pelota.mp4',
     instruccionCorta:
       'Curva los dedos en forma de garra/esfera (letra C) sin estirarlos por completo.',
     pasos: [
@@ -282,8 +283,8 @@ export const CATALOGO_SENAS_WIKISIGNS: Record<string, ReglaSenaLSM> = {
   'BUENOS DÍAS': {
     palabra: 'BUENOS DÍAS',
     categoria: 'SALUDO',
-    wikisignsUrl: 'https://www.wikisigns.org/es/lsm/buenos%20d%C3%ADas',
-    youtubeId: 'KCmq76G3oXI',
+    fuenteUrl: 'https://www.youtube.com/watch?v=bY3jLzcPNNo',
+    youtubeId: 'bY3jLzcPNNo',
     instruccionCorta:
       'Estira los 4 dedos juntos (índice, medio, anular y meñique) y dobla el pulgar sobre la palma (letra B).',
     pasos: [
@@ -302,8 +303,8 @@ export const CATALOGO_SENAS_WIKISIGNS: Record<string, ReglaSenaLSM> = {
   LIBRO: {
     palabra: 'LIBRO',
     categoria: 'ESCUELA',
-    wikisignsUrl: 'https://www.wikisigns.org/es/lsm/Libro%20%28A%29',
-    youtubeId: 'NVTYaHtBayU',
+    fuenteUrl: 'https://aulex.org/lsm/?busca=libro',
+    videoMp4: 'https://aulex.org/lsm/video/libro.mp4',
     instruccionCorta:
       'Muestra AMBAS manos abiertas frente a la cámara como las dos páginas de un libro.',
     pasos: [
@@ -322,8 +323,8 @@ export const CATALOGO_SENAS_WIKISIGNS: Record<string, ReglaSenaLSM> = {
   GRACIAS: {
     palabra: 'GRACIAS',
     categoria: 'CORTESÍA',
-    wikisignsUrl: 'https://www.wikisigns.org/es/lsm/gracias',
-    youtubeId: 'JH4GfJncYdw',
+    fuenteUrl: 'https://www.youtube.com/watch?v=jAvN4wvvpgY',
+    youtubeId: 'jAvN4wvvpgY',
     instruccionCorta:
       'Abre la mano pero dobla el dedo medio hacia adelante (configuración de Gracias en LSM).',
     pasos: [
@@ -342,8 +343,8 @@ export const CATALOGO_SENAS_WIKISIGNS: Record<string, ReglaSenaLSM> = {
   FAMILIA: {
     palabra: 'FAMILIA',
     categoria: 'FAMILIA',
-    wikisignsUrl: 'https://www.wikisigns.org/es/lsm/familia',
-    youtubeId: '44yC0Y8DQxE',
+    fuenteUrl: 'https://aulex.org/lsm/?busca=familia',
+    videoMp4: 'https://aulex.org/lsm/video/familia.mp4',
     instruccionCorta:
       'Une pulgar e índice en círculo (letra F) y estira medio, anular y meñique.',
     pasos: [
@@ -362,7 +363,7 @@ export const CATALOGO_SENAS_WIKISIGNS: Record<string, ReglaSenaLSM> = {
   COMER: {
     palabra: 'COMER',
     categoria: 'ACCIÓN',
-    wikisignsUrl: 'https://www.wikisigns.org/es/lsm/comer',
+    fuenteUrl: 'https://www.wikisigns.org/es/lsm/comer',
     youtubeId: 'dh5rXj3karc',
     instruccionCorta:
       'Junta todas las yemas de tus dedos con el pulgar formando un capullo cerrado hacia tu boca.',
@@ -382,7 +383,7 @@ export const CATALOGO_SENAS_WIKISIGNS: Record<string, ReglaSenaLSM> = {
   FELIZ: {
     palabra: 'FELIZ',
     categoria: 'EMOCIÓN',
-    wikisignsUrl: 'https://www.wikisigns.org/es/lsm/Feliz',
+    fuenteUrl: 'https://www.wikisigns.org/es/lsm/Feliz',
     youtubeId: '4f38YRFz7kw',
     instruccionCorta:
       'Forma la letra F (une índice y pulgar, estira medio, anular y meñique) y muévela con alegría.',

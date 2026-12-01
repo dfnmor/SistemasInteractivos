@@ -1,10 +1,23 @@
 import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react';
-import { FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision';
+import { FaceDetector, FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision';
 import { PerfilNino, Cuento, VistaActiva } from '../types/meexuu';
 import {
   obtenerReglaSenaLSM,
   evaluarManoContraSena,
 } from '../utils/lsmClassifier';
+import { crearSeguimientoGesto, reconocerGesto } from '../utils/gestosPractica';
+import type { GestoPractica } from '../utils/gestosPractica';
+import { crearEstabilizadorEncuadre, hayPocaLuz, manoEnZonaGuia } from '../utils/encuadrePractica';
+import type { AvisoEncuadre } from '../utils/encuadrePractica';
+import {
+  borrarBorradorIntento,
+  guardarBorradorIntento,
+  leerBorradorIntento,
+} from '../services/practicaLocal';
+import type { BorradorIntento } from '../services/practicaLocal';
+import { useConexion, useRecursosSinConexion } from '../utils/conexion';
+import { ReferenciaSena } from './ReferenciaSena';
+import { tieneVideoSena, VideoSena } from './VideoDidactico';
 
 /* =============================================================================
  * MÓDULO 1 — SESIÓN DE SEÑAS (/practica-v2)
@@ -17,16 +30,19 @@ interface ModuloLSMViewProps {
   cuentos: Cuento[];
   senaInicial?: { palabra: string; idEjercicio: number; idCuento?: number };
   modoDemo?: boolean;
+  pausaSensorialActiva: boolean;
   onToggleDemo?: () => void;
   onRegistrarIntento: (
     idEjercicio: number,
-    precision: number
+    precision: number,
+    claveCliente: string
   ) => Promise<{
     titulo: string;
     mensaje: string;
     icono: string;
     cuento_completado?: boolean;
     aviso?: string;
+    puntos_otorgados?: number;
   }>;
   onCambiarSena: (idEjercicio: number, direccion: -1 | 1) => void;
   onNavigate: (vista: VistaActiva, path?: string) => void;
@@ -99,12 +115,52 @@ const PASOS_PREPARACION = [
 ];
 
 const MAX_INTENTOS = 3;
+const TIEMPO_AUTOAVANCE_MS = 4000;
 
-type Fase = 'REFERENCIA' | 'PREPARACION' | 'CAMARA';
+type ManosDetectadas = ReturnType<HandLandmarker['detectForVideo']>['landmarks'];
+type ProgresoGesto = { comando: GestoPractica | null; progreso: number };
+
+type Fase = 'REFERENCIA' | 'PREPARACION' | 'CAMARA' | 'ERROR_CAMARA' | 'GUIA';
+
+function IndicadorGesto({ icono, etiqueta, progreso }: {
+  icono: string;
+  etiqueta: string;
+  progreso: number;
+}) {
+  return (
+    <div className="indicador-gesto">
+      <span className="anillo-gesto" aria-hidden="true">
+        <svg viewBox="0 0 48 48">
+          <circle className="anillo-gesto-fondo" cx="24" cy="24" r="20" />
+          <circle cx="24" cy="24" r="20" pathLength="100" strokeDasharray={`${progreso} 100`} />
+        </svg>
+        <span>{icono}</span>
+      </span>
+      <span>{etiqueta}</span>
+    </div>
+  );
+}
+
+function mensajeErrorCamara(error: unknown): string {
+  const nombre = error instanceof Error ? error.name : '';
+  switch (nombre) {
+    case 'NotAllowedError':
+    case 'SecurityError':
+      return 'El permiso de cámara está bloqueado. Abre los permisos del sitio en el navegador, permite la cámara y vuelve a intentar.';
+    case 'NotFoundError':
+      return 'No encontramos una cámara. Conecta una cámara o usa la guía visual.';
+    case 'NotReadableError':
+    case 'AbortError':
+      return 'La cámara no está disponible. Cierra otras aplicaciones que puedan estar usándola y vuelve a intentar.';
+    default:
+      return 'No pudimos encender la cámara. Revisa la conexión o usa la guía visual.';
+  }
+}
 type Resultado = 'EXITO_INICIAL' | 'EXITO' | 'CASI';
 
 export const ModuloLSMView: React.FC<ModuloLSMViewProps> = ({
   perfilActivo,
+  pausaSensorialActiva,
   cuentos,
   senaInicial,
   modoDemo = false,
@@ -112,6 +168,8 @@ export const ModuloLSMView: React.FC<ModuloLSMViewProps> = ({
   onRegistrarIntento,
   onNavigate,
 }) => {
+  const enLinea = useConexion();
+  const recursosSinConexion = useRecursosSinConexion();
   const esNoLector = perfilActivo.nivel_lectura === 'NO_LECTOR';
 
   const todosEjerciciosLSM = useMemo<EjercicioLSMItem[]>(() => {
@@ -168,13 +226,28 @@ export const ModuloLSMView: React.FC<ModuloLSMViewProps> = ({
   const categoria = reglaLSM.categoria;
   const iconoSena = ICONO_POR_SENA[senaActual.palabra] || '✋';
 
-  const [verVideoWikisigns, setVerVideoWikisigns] = useState(false);
+  const [videoSolicitado, setVerVideoWikisigns] = useState(false);
+  const verVideoWikisigns = enLinea && videoSolicitado;
+  const [borradorPendiente, setBorradorPendiente] = useState(
+    () => leerBorradorIntento(perfilActivo.id_perfil)
+  );
+  const borradorActivoRef = useRef<BorradorIntento | null>(null);
+  const idEjercicioRef = useRef(senaActual.id_ejercicio);
+  const [intentoInterrumpido, setIntentoInterrumpido] = useState(false);
+  const [avisoEncuadre, setAvisoEncuadre] = useState<AvisoEncuadre>(null);
+  const [manoFueraDeGuia, setManoFueraDeGuia] = useState(false);
+  const [puntosOtorgados, setPuntosOtorgados] = useState<number>();
   const [fase, setFase] = useState<Fase>('REFERENCIA');
   const [cuentaReferencia, setCuentaReferencia] = useState(5);
   const [referenciaPausada, setReferenciaPausada] = useState(false);
   const [pasoPreparacion, setPasoPreparacion] = useState(0);
   const [preparacionPausada, setPreparacionPausada] = useState(false);
   const [videoReal, setVideoReal] = useState(false);
+  const [videoEnReproduccion, setVideoEnReproduccion] = useState(false);
+  const [modeloListo, setModeloListo] = useState(false);
+  const [errorCamara, setErrorCamara] = useState('');
+  const solicitudCamaraRef = useRef(0);
+  const solicitandoCamaraRef = useRef(false);
   const [ninoDetectado, setNinoDetectado] = useState(true);
 
   const [referencia, setReferencia] = useState<'OCULTA' | 'NORMAL' | 'LENTA'>(
@@ -198,6 +271,29 @@ export const ModuloLSMView: React.FC<ModuloLSMViewProps> = ({
   const [errorIntento, setErrorIntento] = useState<string | null>(null);
   const [avisoIntento, setAvisoIntento] = useState<string | null>(null);
   const [ultimoIntentoAprobado, setUltimoIntentoAprobado] = useState(false);
+  const [pausaPractica, setPausaPractica] = useState(false);
+  const [paginaOculta, setPaginaOculta] = useState(() => document.hidden);
+  const [autoavanceActivo, setAutoavanceActivo] = useState(false);
+  const [pausaAutoavance, setPausaAutoavance] = useState(false);
+  const [segundosAutoavance, setSegundosAutoavance] = useState(4);
+  const [progresoGesto, setProgresoGesto] = useState<ProgresoGesto | null>(null);
+  const [esperandoManoNueva, setEsperandoManoNueva] = useState(false);
+  const restanteAutoavanceRef = useRef(TIEMPO_AUTOAVANCE_MS);
+  const procesarGestoRef = useRef<((manos: ManosDetectadas, video: HTMLVideoElement, ahora: number) => boolean) | null>(null);
+  const esperarRetirarManoRef = useRef(false);
+
+  const practicaPausada = pausaPractica || pausaSensorialActiva || paginaOculta;
+
+  useEffect(() => {
+    const onVisibilityChange = () => setPaginaOculta(document.hidden);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, []);
+
+  const pausaDeteccionRef = useRef(practicaPausada);
+  useEffect(() => {
+    pausaDeteccionRef.current = practicaPausada;
+  }, [practicaPausada]);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -212,58 +308,27 @@ export const ModuloLSMView: React.FC<ModuloLSMViewProps> = ({
   const palabraObjetivoRef = useRef<string>(senaActual.palabra);
 
   useEffect(() => {
+    idEjercicioRef.current = senaActual.id_ejercicio;
     palabraObjetivoRef.current = senaActual.palabra;
     setPistaEnVivo(obtenerReglaSenaLSM(senaActual.palabra).instruccionCorta);
   }, [senaActual.palabra]);
 
   const visualSena = (pequena = false, lenta = false) => {
-    if (!pequena && verVideoWikisigns && reglaLSM.youtubeId) {
-      return (
-        <div
-          style={{
-            width: '100%',
-            maxWidth: '340px',
-            margin: '0 auto',
-            borderRadius: '14px',
-            overflow: 'hidden',
-            border: '2px solid #93C5FD',
-            backgroundColor: '#000',
-          }}
-        >
-          <iframe
-            width="100%"
-            height="195"
-            src={`https://www.youtube.com/embed/${reglaLSM.youtubeId}?rel=0`}
-            title={`Video WikiSigns LSM: ${senaActual.palabra}`}
-            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-            allowFullScreen
-            style={{ display: 'block', border: 0 }}
-          />
-        </div>
-      );
+    if (!pequena && verVideoWikisigns && tieneVideoSena(reglaLSM)) {
+      return <VideoSena regla={reglaLSM} />;
     }
 
-    return senaActual.imagen_sena ? (
-      <img
-        className={`sena-imagen${pequena ? ' sena-imagen-pequena' : ''}`}
-        src={senaActual.imagen_sena}
-        alt={`Seña de ${senaActual.palabra.toLocaleLowerCase('es')}`}
-      />
-    ) : (
-      <span
-        className={
-          lenta
-            ? 'dix09-reference-playing-slow'
-            : 'dix09-reference-playing-normal'
-        }
-        aria-hidden="true"
-      >
-        ✋ {iconoSena}
-      </span>
+    return (
+      <div className={lenta ? 'demostracion-lenta-local' : undefined}>
+        <ReferenciaSena regla={reglaLSM} imagen={senaActual.imagen_sena} compacta={pequena} />
+      </div>
     );
   };
 
   const detenerCamara = useCallback(() => {
+    solicitudCamaraRef.current += 1;
+    solicitandoCamaraRef.current = false;
+    if (videoRef.current) videoRef.current.srcObject = null;
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((t) => t.stop());
       streamRef.current = null;
@@ -272,8 +337,54 @@ export const ModuloLSMView: React.FC<ModuloLSMViewProps> = ({
 
   useEffect(() => detenerCamara, [detenerCamara]);
 
+  const suspenderCaptura = useCallback(() => {
+    if (!capturaActivaRef.current) return;
+    capturaActivaRef.current = false;
+    muestrasPrecisionRef.current = [];
+    precisionEnVivoRef.current = 0;
+    setPrecisionEnVivo(0);
+    setCuenta(null);
+    setIntentoInterrumpido(Boolean(borradorActivoRef.current));
+  }, []);
+
+  const limpiarCaptura = useCallback(() => {
+    suspenderCaptura();
+    setAvisoEncuadre(null);
+    setManoFueraDeGuia(false);
+    detenerCamara();
+    capturaActivaRef.current = false;
+    manoPresenteRef.current = false;
+    muestrasPrecisionRef.current = [];
+    precisionEnVivoRef.current = 0;
+    setPrecisionEnVivo(0);
+    setManosDetectadas(false);
+    setCuenta(null);
+    setVideoReal(false);
+    setVideoEnReproduccion(false);
+    setModeloListo(false);
+    esperarRetirarManoRef.current = false;
+    setEsperandoManoNueva(false);
+    setMostrarResultado(false);
+    setUltimoIntentoAprobado(false);
+    intentoFinalizadoRef.current = false;
+    setReferencia('OCULTA');
+  }, [detenerCamara, suspenderCaptura]);
+
+  const mostrarErrorCamara = useCallback((mensaje: string) => {
+    limpiarCaptura();
+    setErrorCamara(mensaje);
+    setFase('ERROR_CAMARA');
+  }, [limpiarCaptura]);
+
+  const abrirGuia = () => {
+    limpiarCaptura();
+    setVerVideoWikisigns(false);
+    setFase('GUIA');
+  };
+
   const registrarIntento = useCallback(
     async (valor: number) => {
+      if (guardandoRef.current) return;
       const inicio = Date.now();
       intentoFinalizadoRef.current = true;
       setGuardando(true);
@@ -285,10 +396,14 @@ export const ModuloLSMView: React.FC<ModuloLSMViewProps> = ({
       setErrorIntento(null);
       setAvisoIntento(null);
       try {
-        const resultadoGuardado = await onRegistrarIntento(
-          senaActual.id_ejercicio,
-          valor
-        );
+        const borrador = borradorActivoRef.current;
+        const clave = borrador?.idEjercicio === senaActual.id_ejercicio
+          ? borrador.clave
+          : crypto.randomUUID();
+        const resultadoGuardado = await onRegistrarIntento(senaActual.id_ejercicio, valor, clave);
+        borradorActivoRef.current = null;
+        setIntentoInterrumpido(false);
+        setPuntosOtorgados(resultadoGuardado.puntos_otorgados);
         const esperaRestante = 800 - (Date.now() - inicio);
         if (esperaRestante > 0) {
           await new Promise((resolve) =>
@@ -299,6 +414,9 @@ export const ModuloLSMView: React.FC<ModuloLSMViewProps> = ({
         const aprobado = valor > 60;
         setPrecision(valor);
         setResultado(aprobado ? 'EXITO' : 'CASI');
+        restanteAutoavanceRef.current = TIEMPO_AUTOAVANCE_MS;
+        setSegundosAutoavance(4);
+        setPausaAutoavance(false);
         setUltimoIntentoAprobado(aprobado);
         setIntentosFallidos((actuales) =>
           aprobado ? 0 : actuales >= MAX_INTENTOS ? 1 : actuales + 1
@@ -325,6 +443,19 @@ export const ModuloLSMView: React.FC<ModuloLSMViewProps> = ({
     [onRegistrarIntento, senaActual.id_ejercicio]
   );
 
+  useEffect(() => {
+    const video = videoRef.current;
+    const stream = streamRef.current;
+    if (fase !== 'CAMARA' || !videoReal || !video || !stream) return;
+    video.srcObject = stream;
+    video.muted = true;
+    void video.play().catch(() => {
+      if (streamRef.current === stream) {
+        mostrarErrorCamara('No pudimos iniciar la imagen de la cámara. Vuelve a intentar o usa la guía visual.');
+      }
+    });
+  }, [fase, videoReal, mostrarErrorCamara]);
+
   // Detección y Clasificación Geométrica en Tiempo Real con MediaPipe HandLandmarker
   useEffect(() => {
     let activo = true;
@@ -334,29 +465,49 @@ export const ModuloLSMView: React.FC<ModuloLSMViewProps> = ({
     let prevWristX: number | null = null;
     let prevWristY: number | null = null;
     let movimientoSuavizado = 0;
+    let detectorRostros: FaceDetector | null = null;
+    let ultimaRevision = -Infinity;
+    let avisoActual: AvisoEncuadre = null;
+    const estabilizarAviso = crearEstabilizadorEncuadre();
+    const muestraLuz = document.createElement('canvas');
+    muestraLuz.width = 32;
+    muestraLuz.height = 24;
+    const contextoLuz = muestraLuz.getContext('2d', { willReadFrequently: true });
 
     const iniciar = async () => {
       try {
-        const vision = await FilesetResolver.forVisionTasks(
-          'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.2.3/wasm'
-        );
+        const vision = await FilesetResolver.forVisionTasks('/vision');
+        const opcionesManos = {
+          baseOptions: { modelAssetPath: '/vision/hand_landmarker.task' },
+          runningMode: 'VIDEO' as const,
+          numHands: 3,
+          minHandDetectionConfidence: 0.65,
+        };
         const landmarker = await HandLandmarker.createFromOptions(vision, {
-          baseOptions: {
-            modelAssetPath:
-              'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',
-            delegate: 'GPU',
-          },
-          runningMode: 'VIDEO',
-          numHands: 2,
-        });
+          ...opcionesManos,
+          baseOptions: { ...opcionesManos.baseOptions, delegate: 'GPU' },
+        }).catch(() => HandLandmarker.createFromOptions(vision, opcionesManos));
         if (!activo) {
           landmarker.close();
           return;
         }
         landmarkerRef.current = landmarker;
+        setModeloListo(true);
+        void FaceDetector.createFromOptions(vision, {
+          baseOptions: { modelAssetPath: '/vision/blaze_face_short_range.tflite' },
+          runningMode: 'VIDEO',
+          minDetectionConfidence: 0.62,
+        }).then((detector) => {
+          if (activo) detectorRostros = detector;
+          else detector.close();
+        }).catch(() => {
+          // La detección de manos sigue disponible si el dispositivo no puede ejecutar ambos modelos.
+        });
 
         const detectar = () => {
           if (!activo) return;
+          frame = requestAnimationFrame(detectar);
+          if (pausaDeteccionRef.current || document.hidden) return;
           const video = videoRef.current;
           const canvas = canvasRef.current;
           const ctx = canvas?.getContext('2d');
@@ -372,11 +523,53 @@ export const ModuloLSMView: React.FC<ModuloLSMViewProps> = ({
             canvas.height = video.videoHeight;
             ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-            const manos = landmarker.detectForVideo(
-              video,
-              performance.now()
-            ).landmarks;
-            const presente = manos.length > 0;
+            const ahora = performance.now();
+            let manos: ManosDetectadas;
+            try {
+              manos = landmarker.detectForVideo(video, ahora).landmarks;
+            } catch {
+              mostrarErrorCamara('Se interrumpió el reconocimiento de señas. Vuelve a intentarlo o usa la guía visual.');
+              return;
+            }
+            if (ahora - ultimaRevision >= 350) {
+              ultimaRevision = ahora;
+              let rostros = 0;
+              if (detectorRostros) {
+                try {
+                  rostros = detectorRostros.detectForVideo(video, ahora).detections.length;
+                } catch {
+                  detectorRostros.close();
+                  detectorRostros = null;
+                }
+              }
+              let pocaLuz = false;
+              if (contextoLuz) {
+                contextoLuz.drawImage(video, 0, 0, muestraLuz.width, muestraLuz.height);
+                pocaLuz = hayPocaLuz(contextoLuz.getImageData(0, 0, muestraLuz.width, muestraLuz.height));
+              }
+              const nuevoAviso = estabilizarAviso(rostros > 1 || manos.length > 2
+                ? 'PERSONAS' : pocaLuz ? 'LUZ' : null);
+              if (nuevoAviso !== avisoActual) {
+                avisoActual = nuevoAviso;
+                setAvisoEncuadre(nuevoAviso);
+              }
+            }
+
+            if (avisoActual || manos.length > 2) {
+              suspenderCaptura();
+              manoPresenteRef.current = false;
+              setManosDetectadas(false);
+              setManoFueraDeGuia(false);
+              return;
+            }
+            if (procesarGestoRef.current?.(manos, video, ahora)) return;
+            const manosEnGuia = manos.filter((mano) => manoEnZonaGuia(mano, video));
+            const presente = manosEnGuia.length > 0;
+            setManoFueraDeGuia(!presente && manos.length > 0);
+            if (manos.length === 0 && esperarRetirarManoRef.current) {
+              esperarRetirarManoRef.current = false;
+              setEsperandoManoNueva(false);
+            }
 
             if (presente !== manoPresenteRef.current) {
               manoPresenteRef.current = presente;
@@ -384,24 +577,27 @@ export const ModuloLSMView: React.FC<ModuloLSMViewProps> = ({
               setNinoDetectado(presente);
               if (
                 presente &&
+                !esperarRetirarManoRef.current &&
                 !capturaActivaRef.current &&
                 !guardandoRef.current &&
                 !intentoFinalizadoRef.current
               ) {
+                const anterior = borradorActivoRef.current;
+                const borrador = anterior?.idEjercicio === idEjercicioRef.current ? anterior : {
+                  idEjercicio: idEjercicioRef.current,
+                  clave: crypto.randomUUID(),
+                  segundos: 5,
+                };
+                borradorActivoRef.current = borrador;
+                guardarBorradorIntento(perfilActivo.id_perfil, borrador);
                 capturaActivaRef.current = true;
                 muestrasPrecisionRef.current = [];
-                setCuenta(5);
+                setIntentoInterrumpido(false);
+                setCuenta(borrador.segundos);
               }
             }
 
-            if (capturaActivaRef.current && !presente) {
-              capturaActivaRef.current = false;
-              muestrasPrecisionRef.current = [];
-              precisionEnVivoRef.current = 0;
-              setPrecisionEnVivo(0);
-              setCuenta(null);
-              setGuardando(false);
-            }
+            if (!presente) suspenderCaptura();
 
             if (!presente) {
               prevWristX = null;
@@ -411,7 +607,7 @@ export const ModuloLSMView: React.FC<ModuloLSMViewProps> = ({
             }
 
             if (presente) {
-              const wrist = manos[0][0];
+              const wrist = manosEnGuia[0][0];
               if (prevWristX !== null && prevWristY !== null) {
                 const delta = Math.hypot(
                   wrist.x - prevWristX,
@@ -424,7 +620,7 @@ export const ModuloLSMView: React.FC<ModuloLSMViewProps> = ({
 
               const evaluacion = evaluarManoContraSena(
                 palabraObjetivoRef.current,
-                manos,
+                manosEnGuia,
                 movimientoSuavizado
               );
 
@@ -488,11 +684,12 @@ export const ModuloLSMView: React.FC<ModuloLSMViewProps> = ({
               }
             }
           }
-          frame = requestAnimationFrame(detectar);
         };
         frame = requestAnimationFrame(detectar);
       } catch {
-        setManosDetectadas(false);
+        if (activo) {
+          mostrarErrorCamara('No pudimos cargar el reconocimiento de señas. Revisa tu conexión a internet o practica con la guía visual.');
+        }
       }
     };
 
@@ -500,19 +697,27 @@ export const ModuloLSMView: React.FC<ModuloLSMViewProps> = ({
     return () => {
       activo = false;
       cancelAnimationFrame(frame);
+      detectorRostros?.close();
       landmarkerRef.current?.close();
       landmarkerRef.current = null;
     };
-  }, [fase, videoReal]);
+  }, [fase, videoReal, mostrarErrorCamara, suspenderCaptura, perfilActivo.id_perfil]);
 
   // Cuenta regresiva 5, 4, 3, 2, 1 que al llegar a 0 califica automáticamente sin bloquearse
   useEffect(() => {
-    if (cuenta === null || !capturaActivaRef.current) return;
+    if (practicaPausada || cuenta === null || !capturaActivaRef.current) return;
     if (cuenta > 0) {
-      const timer = window.setTimeout(
-        () => setCuenta((n) => (n === null ? null : n - 1)),
-        1000
-      );
+      const timer = window.setTimeout(() => {
+        if (!capturaActivaRef.current) return;
+        const restantes = cuenta - 1;
+        const borrador = borradorActivoRef.current;
+        if (restantes > 0 && borrador) {
+          const actualizado = { ...borrador, segundos: restantes };
+          borradorActivoRef.current = actualizado;
+          guardarBorradorIntento(perfilActivo.id_perfil, actualizado);
+        }
+        setCuenta(restantes);
+      }, 1000);
       return () => window.clearTimeout(timer);
     }
     capturaActivaRef.current = false;
@@ -529,7 +734,7 @@ export const ModuloLSMView: React.FC<ModuloLSMViewProps> = ({
       );
     }
     void registrarIntento(calificacionFinal);
-  }, [cuenta, registrarIntento]);
+  }, [cuenta, practicaPausada, registrarIntento, perfilActivo.id_perfil]);
 
   // Al cambiar de seña se reinicia el estado del intento, pero si la cámara ya estaba encendida permanece encendida
   useEffect(() => {
@@ -548,8 +753,8 @@ export const ModuloLSMView: React.FC<ModuloLSMViewProps> = ({
     capturaActivaRef.current = false;
     muestrasPrecisionRef.current = [];
     setCuenta(null);
-    if (!streamRef.current) {
-      setFase('REFERENCIA');
+    if (!streamRef.current && !solicitandoCamaraRef.current) {
+      setFase((actual) => actual === 'GUIA' ? actual : 'REFERENCIA');
       setCuentaReferencia(5);
       setReferenciaPausada(false);
       setPasoPreparacion(0);
@@ -558,32 +763,50 @@ export const ModuloLSMView: React.FC<ModuloLSMViewProps> = ({
   }, [senaActual.id_ejercicio]);
 
   const encenderCamara = useCallback(async () => {
+    if (solicitandoCamaraRef.current || streamRef.current) return;
+    solicitandoCamaraRef.current = true;
+    const solicitud = ++solicitudCamaraRef.current;
     setFase('CAMARA');
+    setErrorCamara('');
     setNinoDetectado(false);
-    if (streamRef.current) {
-      setVideoReal(true);
-      if (videoRef.current && videoRef.current.srcObject !== streamRef.current) {
-        videoRef.current.srcObject = streamRef.current;
-      }
-      return;
-    }
+
     try {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        mostrarErrorCamara('El navegador no puede acceder a la cámara. Abre la aplicación en una conexión segura o continúa con la guía visual.');
+        return;
+      }
       const stream = await navigator.mediaDevices.getUserMedia({
         video: { facingMode: 'user', width: 640, height: 480 },
         audio: false,
       });
+      if (solicitud !== solicitudCamaraRef.current) {
+        stream.getTracks().forEach((pista) => pista.stop());
+        return;
+      }
       streamRef.current = stream;
+      const pista = stream.getVideoTracks()[0];
+      const alDesconectar = () => {
+        if (streamRef.current === stream) {
+          mostrarErrorCamara('La cámara se desconectó. Vuelve a conectarla o continúa con la guía visual.');
+        }
+      };
+      if (!pista || pista.readyState === 'ended') {
+        alDesconectar();
+        return;
+      }
+      pista.addEventListener('ended', alDesconectar, { once: true });
       setVideoReal(true);
-      requestAnimationFrame(() => {
-        if (videoRef.current) videoRef.current.srcObject = stream;
-      });
-    } catch {
-      setVideoReal(false);
+    } catch (error) {
+      if (solicitud === solicitudCamaraRef.current) {
+        mostrarErrorCamara(mensajeErrorCamara(error));
+      }
+    } finally {
+      if (solicitud === solicitudCamaraRef.current) solicitandoCamaraRef.current = false;
     }
-  }, []);
+  }, [mostrarErrorCamara]);
 
   useEffect(() => {
-    if (fase !== 'REFERENCIA' || referenciaPausada || verVideoWikisigns) return;
+    if (borradorPendiente || fase !== 'REFERENCIA' || practicaPausada || referenciaPausada || verVideoWikisigns) return;
     if (cuentaReferencia === 0) {
       setFase('PREPARACION');
       return;
@@ -594,10 +817,10 @@ export const ModuloLSMView: React.FC<ModuloLSMViewProps> = ({
       1000
     );
     return () => window.clearTimeout(timer);
-  }, [fase, cuentaReferencia, referenciaPausada, verVideoWikisigns]);
+  }, [borradorPendiente, fase, cuentaReferencia, practicaPausada, referenciaPausada, verVideoWikisigns]);
 
   useEffect(() => {
-    if (fase !== 'PREPARACION' || preparacionPausada) return;
+    if (fase !== 'PREPARACION' || practicaPausada || preparacionPausada) return;
     const t = setTimeout(() => {
       if (pasoPreparacion < PASOS_PREPARACION.length - 1) {
         setPasoPreparacion((p) => p + 1);
@@ -606,7 +829,7 @@ export const ModuloLSMView: React.FC<ModuloLSMViewProps> = ({
       }
     }, 1500);
     return () => clearTimeout(t);
-  }, [fase, pasoPreparacion, preparacionPausada, encenderCamara]);
+  }, [fase, pasoPreparacion, practicaPausada, preparacionPausada, encenderCamara]);
 
   const evaluarIntento = (valor: number) => {
     setNinoDetectado(true);
@@ -628,8 +851,280 @@ export const ModuloLSMView: React.FC<ModuloLSMViewProps> = ({
       ? todosEjerciciosLSM[indiceGlobalActual + 1]
       : todosEjerciciosLSM[0];
 
+  const indiceEnCuento = ejerciciosDelCuentoActual.findIndex(
+    (ejercicio) => ejercicio.id_ejercicio === senaActual.id_ejercicio
+  );
+  const siguienteEnCuento = indiceEnCuento < 0 ? undefined : ejerciciosDelCuentoActual[indiceEnCuento + 1];
+  const idSiguienteAuto = siguienteEnCuento?.id_ejercicio;
+  const idSiguienteManual = siguienteSenaGlobal.id_ejercicio;
   const puedeReintentar = mostrarResultado || errorIntento !== null;
+  const ofreceAutoavance = Boolean(
+    fase === 'CAMARA' && idSiguienteAuto && mostrarResultado && ultimoIntentoAprobado && !cuentoCompletado
+  );
+  const autoavanceEnPausa = pausaAutoavance || practicaPausada || referencia !== 'OCULTA';
+  const gestosVisibles = fase === 'CAMARA' && modeloListo && mostrarResultado;
+  const gestosEnPausa = Boolean(avisoEncuadre) || practicaPausada || referencia === 'NORMAL' || verVideoWikisigns;
+
+  const terminarCapturaParaCambiar = useCallback(() => {
+    procesarGestoRef.current = null;
+    const manoEnCamara = Boolean(streamRef.current && manoPresenteRef.current);
+    esperarRetirarManoRef.current = manoEnCamara;
+    setEsperandoManoNueva(manoEnCamara);
+    capturaActivaRef.current = false;
+    manoPresenteRef.current = false;
+    muestrasPrecisionRef.current = [];
+    setCuenta(null);
+    setManosDetectadas(false);
+    setVerVideoWikisigns(false);
+    setReferencia('OCULTA');
+    setMostrarResultado(false);
+    setErrorIntento(null);
+    setUltimoIntentoAprobado(false);
+  }, []);
+
+  const reintentar = useCallback(() => {
+    if (guardandoRef.current) return;
+    terminarCapturaParaCambiar();
+    intentoFinalizadoRef.current = false;
+  }, [terminarCapturaParaCambiar]);
+
+  const avanzarSena = useCallback((idEjercicio: number) => {
+    if (guardandoRef.current || idEjercicio === idEjercicioSeleccionado) return;
+    terminarCapturaParaCambiar();
+    setIdEjercicioSeleccionado(idEjercicio);
+  }, [idEjercicioSeleccionado, terminarCapturaParaCambiar]);
+
+  useEffect(() => {
+    if (!gestosVisibles || gestosEnPausa) return;
+    const seguir = crearSeguimientoGesto();
+
+    procesarGestoRef.current = (manos, video, ahora) => {
+      const estado = seguir(reconocerGesto(manos, video), ahora);
+      setProgresoGesto((anterior) => anterior?.comando === estado.comando &&
+        anterior.progreso === estado.progreso ? anterior : estado);
+      if (estado.progreso < 100 || guardandoRef.current) return false;
+      if (estado.comando === 'REINTENTAR') reintentar();
+      else avanzarSena(idSiguienteManual);
+      return true;
+    };
+    return () => {
+      procesarGestoRef.current = null;
+      setProgresoGesto(null);
+    };
+  }, [gestosVisibles, gestosEnPausa, idSiguienteManual, reintentar, avanzarSena]);
+
+  useEffect(() => {
+    if (!ofreceAutoavance || !autoavanceActivo || autoavanceEnPausa || !idSiguienteAuto) return;
+    const final = performance.now() + restanteAutoavanceRef.current;
+    const dibujarContador = window.setInterval(() => {
+      setSegundosAutoavance(Math.max(0, Math.ceil((final - performance.now()) / 1000)));
+    }, 100);
+    const avanzar = window.setTimeout(() => {
+      if (!document.hidden) avanzarSena(idSiguienteAuto);
+    }, restanteAutoavanceRef.current);
+    return () => {
+      restanteAutoavanceRef.current = Math.max(0, final - performance.now());
+      window.clearInterval(dibujarContador);
+      window.clearTimeout(avanzar);
+    };
+  }, [ofreceAutoavance, autoavanceActivo, autoavanceEnPausa, idSiguienteAuto, avanzarSena]);
+
+  useEffect(() => {
+    const atajo = (evento: KeyboardEvent) => {
+      if (borradorPendiente || evento.defaultPrevented || evento.altKey || evento.ctrlKey || evento.metaKey || evento.repeat) return;
+      const objetivo = evento.target;
+      if (objetivo instanceof HTMLElement &&
+          objetivo.closest('input, select, textarea, [contenteditable="true"]')) return;
+      const tecla = evento.key.toLowerCase();
+      if (tecla === ' ' && !(objetivo instanceof HTMLElement && objetivo.closest('button, a, summary'))) {
+        if (fase === 'ERROR_CAMARA' || fase === 'GUIA') return;
+        evento.preventDefault();
+        setPausaPractica((pausada) => !pausada);
+      } else if (tecla === 'r' && fase !== 'ERROR_CAMARA') {
+        evento.preventDefault();
+        if (fase === 'GUIA' || fase === 'REFERENCIA') {
+          if (enLinea && tieneVideoSena(reglaLSM)) {
+            setReferenciaPausada(true);
+            setVerVideoWikisigns((visible) => !visible);
+          }
+        } else {
+          setReferencia((actual) => actual === 'NORMAL' ? 'OCULTA' : 'NORMAL');
+        }
+      } else if (tecla === 'n' && fase !== 'ERROR_CAMARA' && (fase !== 'GUIA' || idSiguienteAuto)) {
+        evento.preventDefault();
+        avanzarSena(fase === 'GUIA' ? idSiguienteAuto! : idSiguienteManual);
+      } else if (tecla === 'escape' && referencia === 'NORMAL') {
+        evento.preventDefault();
+        setReferencia('OCULTA');
+      }
+    };
+    window.addEventListener('keydown', atajo);
+    return () => window.removeEventListener('keydown', atajo);
+  }, [borradorPendiente, enLinea, fase, referencia, reglaLSM, avanzarSena, idSiguienteAuto, idSiguienteManual]);
   const esCasi = resultado === 'CASI';
+  const referenciaEnResultado = referencia === 'LENTA' && gestosVisibles;
+
+  const contenidoReferencia = referencia !== 'OCULTA' && (
+    <div
+      className={referenciaEnResultado ? 'card-aaa referencia-en-resultado' : 'referencia-overlay'}
+      role={referenciaEnResultado ? 'region' : 'dialog'}
+      aria-label="Demostración de seña de referencia"
+      onClick={(e) => e.stopPropagation()}
+      style={{ overflowY: 'auto' }}
+    >
+      {referencia === 'LENTA' && (
+        <p
+          style={{
+            margin: 0,
+            fontWeight: 700,
+            fontSize: '1.2rem',
+            color: referenciaEnResultado ? 'var(--text-primary)' : '#FDE68A',
+          }}
+        >
+          <span aria-hidden="true">💪🌟 </span>¡Casi! Intenta otra vez
+        </p>
+      )}
+      <div className="referencia-visual">
+        {visualSena(false, referencia === 'LENTA')}
+      </div>
+      <span
+        className="pill-label"
+        style={{
+          backgroundColor: '#FFFFFF',
+          color: '#0F172A',
+          fontSize: '0.95rem',
+        }}
+      >
+        {referencia === 'LENTA'
+          ? `🐢 Guía paso a paso: ${senaActual.palabra}`
+          : `▶ Seña: ${senaActual.palabra}`}
+      </span>
+      {!esNoLector && (
+        <div
+          style={{
+            fontSize: '0.85rem',
+            color: '#F8FAFC',
+            maxWidth: '340px',
+            textAlign: 'left',
+            backgroundColor: 'rgba(15, 23, 42, 0.75)',
+            padding: '8px 12px',
+            borderRadius: '10px',
+          }}
+        >
+          {reglaLSM.pasos.map((paso) => (
+            <div key={paso}>{paso}</div>
+          ))}
+        </div>
+      )}
+      <div
+        style={{
+          display: 'flex',
+          gap: '8px',
+          flexWrap: 'wrap',
+          justifyContent: 'center',
+        }}
+      >
+        <button
+          type="button"
+          className="btn-secondary-aaa"
+          disabled={!enLinea || !tieneVideoSena(reglaLSM)}
+          onClick={() => setVerVideoWikisigns((v) => !v)}
+        >
+          {verVideoWikisigns
+            ? '🖼️ Ver imagen'
+            : '🎬 Video de referencia'}
+        </button>
+        <button
+          type="button"
+          className="btn-success-aaa"
+          onClick={referencia === 'LENTA' ? reintentar : () => setReferencia('OCULTA')}
+        >
+          ✓ {esNoLector ? '¡Listo!' : '¡Listo, intentar de nuevo!'}
+        </button>
+      </div>
+    </div>
+  );
+
+  if (borradorPendiente) {
+    const ejercicio = todosEjerciciosLSM.find((item) => item.id_ejercicio === borradorPendiente.idEjercicio);
+    return (
+      <section className="card-aaa" aria-labelledby="titulo-intento-interrumpido">
+        <h1 id="titulo-intento-interrumpido" className="section-title">Retoma tu práctica</h1>
+        <p>{ejercicio ? `Seña de ${ejercicio.palabra_o_sena} · ` : ''}{borradorPendiente.segundos} s de captura pendientes.</p>
+        <div className="dix11-practica-controles">
+          <button
+            type="button"
+            className="btn-primary-aaa"
+            disabled={!ejercicio}
+            onClick={() => {
+              borradorActivoRef.current = borradorPendiente;
+              setBorradorPendiente(null);
+              setIdEjercicioSeleccionado(borradorPendiente.idEjercicio);
+              setIntentoInterrumpido(true);
+              void encenderCamara();
+            }}
+          >
+            Reanudar intento
+          </button>
+          <button
+            type="button"
+            className="btn-secondary-aaa"
+            onClick={() => {
+              borrarBorradorIntento(perfilActivo.id_perfil, borradorPendiente.clave);
+              setBorradorPendiente(null);
+            }}
+          >
+            Empezar un nuevo intento
+          </button>
+        </div>
+      </section>
+    );
+  }
+
+  if (fase === 'ERROR_CAMARA' || fase === 'GUIA') {
+    const enGuia = fase === 'GUIA';
+    const siguiente = siguienteEnCuento;
+    return (
+      <section className="card-aaa" aria-labelledby="titulo-guia-senas">
+        <h1 className="section-title" id="titulo-guia-senas">
+          {enGuia ? '👋 Práctica con guía visual' : '📷 La cámara necesita ayuda'}
+        </h1>
+        {enGuia ? (
+          <>
+            <h2>Seña de {senaActual.palabra}</h2>
+            <div className="sena-intro-visual">{visualSena()}</div>
+            <ul>
+              {reglaLSM.pasos.map((paso) => <li key={paso}>{paso}</li>)}
+            </ul>
+            <p className="text-support">Practica a tu ritmo. La guía no califica ni otorga estrellas.</p>
+            {enLinea && tieneVideoSena(reglaLSM) && (
+              <button type="button" className="btn-secondary-aaa" onClick={() => setVerVideoWikisigns((actual) => !actual)}>
+                {verVideoWikisigns ? 'Ver ilustración' : 'Ver o repetir video de la seña'}
+              </button>
+            )}
+            {siguiente && (
+              <button type="button" className="btn-primary-aaa" onClick={() => avanzarSena(siguiente.id_ejercicio)}>
+                Siguiente seña de la guía
+              </button>
+            )}
+          </>
+        ) : (
+          <>
+            <p role="alert">{errorCamara}</p>
+            <button type="button" className="btn-primary-aaa" onClick={abrirGuia}>
+              Continuar en modo guía visual
+            </button>
+          </>
+        )}
+        <button type="button" className="btn-secondary-aaa" onClick={() => void encenderCamara()}>
+          {enGuia ? 'Practicar con cámara' : 'Volver a intentar la cámara'}
+        </button>
+        <button type="button" className="btn-secondary-aaa" onClick={() => onNavigate('CATALOGO_CUENTOS', '/cuentos')}>
+          Volver a cuentos
+        </button>
+      </section>
+    );
+  }
 
   return (
     <section
@@ -740,7 +1235,8 @@ export const ModuloLSMView: React.FC<ModuloLSMViewProps> = ({
               <button
                 key={ej.id_ejercicio}
                 type="button"
-                onClick={() => setIdEjercicioSeleccionado(ej.id_ejercicio)}
+                aria-pressed={esActual}
+                onClick={() => avanzarSena(ej.id_ejercicio)}
                 style={{
                   minHeight: '48px',
                   padding: '6px 14px',
@@ -776,7 +1272,7 @@ export const ModuloLSMView: React.FC<ModuloLSMViewProps> = ({
             className="form-input-aaa"
             value={senaActual.id_ejercicio}
             onChange={(e) =>
-              setIdEjercicioSeleccionado(Number(e.target.value))
+              avanzarSena(Number(e.target.value))
             }
             style={{
               minHeight: '48px',
@@ -857,15 +1353,61 @@ export const ModuloLSMView: React.FC<ModuloLSMViewProps> = ({
         </div>
       )}
 
+      {(!enLinea || recursosSinConexion) && (
+        <p className="text-support" role="status">
+          {enLinea ? 'Práctica disponible sin internet en este dispositivo.'
+            : 'Estás sin internet. Puedes usar la cámara y las guías. Tus intentos se guardarán en este dispositivo.'}
+        </p>
+      )}
+      <div className="dix11-practica-controles">
+        <button type="button" className="btn-secondary-aaa" onClick={abrirGuia}>
+          Practicar sin cámara
+        </button>
+        <button
+          type="button"
+          className="btn-secondary-aaa"
+          aria-keyshortcuts="Space"
+          aria-pressed={pausaPractica}
+          onClick={() => setPausaPractica((pausada) => !pausada)}
+        >
+          {pausaPractica ? 'Reanudar práctica' : 'Pausar práctica'}
+        </button>
+        <button
+          type="button"
+          className="btn-secondary-aaa"
+          aria-pressed={autoavanceActivo}
+          onClick={() => setAutoavanceActivo((activo) => !activo)}
+        >
+          Avance automático
+        </button>
+      </div>
+      {!esNoLector && <p className="text-support dix11-atajos">Teclado · Espacio: pausa · R: repetir · N: siguiente</p>}
+
+      {avisoEncuadre && (
+        <p className="aviso-encuadre" role="status">
+          {avisoEncuadre === 'LUZ'
+            ? '💡 Hay poca luz o contraluz. Pon una luz frente a ti y evita una ventana a tus espaldas.'
+            : '👤 Que solo aparezca el niño en cámara. Las demás personas pueden hacerse a un lado.'}
+          {' '}La captura está en pausa.
+        </p>
+      )}
+      {fase === 'CAMARA' && !avisoEncuadre && (manoFueraDeGuia || intentoInterrumpido) && (
+        <p className="aviso-encuadre" role="status">
+          ✋ Coloca tu mano dentro del marco para {intentoInterrumpido ? 'continuar el intento' : 'iniciar la captura'}.
+        </p>
+      )}
+
       {/* 3. Visor de cámara AR con MediaPipe HandLandmarker y Clasificador LSM */}
       <div
-        className="ar-camera-stage camara-lsm-stage"
+        className={`ar-camera-stage camara-lsm-stage${gestosVisibles ? ' camara-lsm-stage--gestos' : ''}`}
         style={{ cursor: 'default' }}
       >
         <video
           ref={videoRef}
           autoPlay
           playsInline
+          onPlaying={() => setVideoEnReproduccion(true)}
+          onPause={() => setVideoEnReproduccion(false)}
           muted
           className="ar-video-element"
           style={{ display: fase === 'CAMARA' && videoReal ? 'block' : 'none' }}
@@ -878,7 +1420,7 @@ export const ModuloLSMView: React.FC<ModuloLSMViewProps> = ({
         />
 
         {/* Etiqueta "EN VIVO · Detección activa" (Wireframe 3) */}
-        <div className="live-pill-mockup">
+        {fase === 'CAMARA' && <div className="live-pill-mockup" role="status">
           <span
             aria-hidden="true"
             style={{
@@ -890,13 +1432,43 @@ export const ModuloLSMView: React.FC<ModuloLSMViewProps> = ({
             }}
           />
           <span>
-            {esNoLector
+            {!videoReal
+              ? 'Esperando acceso a la cámara…'
+              : !modeloListo || !videoEnReproduccion
+              ? 'Preparando reconocimiento…'
+              : esNoLector
               ? 'EN VIVO'
               : manosDetectadas
               ? `EN VIVO · Detectado: ${senaDetectadaEnVivo} (${precisionEnVivo}%)`
               : 'EN VIVO · Detección activa'}
           </span>
-        </div>
+        </div>}
+
+        {gestosVisibles && (
+          <div className="visor-gestos" aria-label="Controles por gestos">
+            <div className="zona-gesto-reintentar">
+              <IndicadorGesto
+                icono="✋"
+                etiqueta="Reintentar"
+                progreso={progresoGesto?.comando === 'REINTENTAR' ? progresoGesto.progreso : 0}
+              />
+            </div>
+            <div className="zona-gesto-siguiente">
+              <IndicadorGesto
+                icono="👍"
+                etiqueta="Siguiente"
+                progreso={progresoGesto?.comando === 'SIGUIENTE' ? progresoGesto.progreso : 0}
+              />
+            </div>
+            <p className="instruccion-gestos">
+              {gestosEnPausa ? 'Gestos en pausa' : 'Baja la mano y luego mantén el gesto durante 2 segundos.'}
+            </p>
+          </div>
+        )}
+
+        {esperandoManoNueva && !mostrarResultado && (
+          <p className="instruccion-gestos" role="status">Retira la mano del cuadro y vuélvela a mostrar.</p>
+        )}
 
         {cuenta !== null && (
           <div
@@ -925,7 +1497,7 @@ export const ModuloLSMView: React.FC<ModuloLSMViewProps> = ({
           <span className="esq esq-bl" />
           <span className="esq esq-br" />
 
-          {cuenta === null && !guardando && !manosDetectadas && (
+          {modeloListo && !gestosVisibles && cuenta === null && !guardando && !manosDetectadas && (
             <>
               <svg
                 width="120"
@@ -1000,14 +1572,13 @@ export const ModuloLSMView: React.FC<ModuloLSMViewProps> = ({
               <button
                 type="button"
                 className="btn-secondary-aaa"
+                disabled={!enLinea || !tieneVideoSena(reglaLSM)}
                 onClick={() => {
                   setVerVideoWikisigns((v) => !v);
                   setReferenciaPausada(true);
                 }}
               >
-                {verVideoWikisigns
-                  ? '🖼️ Ver ilustración'
-                  : '🎬 Ver video WikiSigns LSM'}
+                {verVideoWikisigns ? '🖼️ Ver ilustración' : enLinea ? '🎬 Ver video LSM' : 'Video disponible con internet'}
               </button>
               <button
                 type="button"
@@ -1076,92 +1647,10 @@ export const ModuloLSMView: React.FC<ModuloLSMViewProps> = ({
           </div>
         )}
 
-        {/* Demostración de la seña de referencia (normal o en cámara lenta cuando falla el reconocimiento) */}
-        {referencia !== 'OCULTA' && (
-          <div
-            className="referencia-overlay"
-            role="dialog"
-            aria-label="Demostración de seña de referencia"
-            onClick={(e) => e.stopPropagation()}
-            style={{ overflowY: 'auto' }}
-          >
-            {referencia === 'LENTA' && (
-              <p
-                style={{
-                  margin: 0,
-                  fontWeight: 700,
-                  fontSize: '1.2rem',
-                  color: '#FDE68A',
-                }}
-              >
-                <span aria-hidden="true">💪🌟 </span>¡Casi! Intenta otra vez
-              </p>
-            )}
-            <div className="referencia-visual">
-              {visualSena(false, referencia === 'LENTA')}
-            </div>
-            <span
-              className="pill-label"
-              style={{
-                backgroundColor: '#FFFFFF',
-                color: '#0F172A',
-                fontSize: '0.95rem',
-              }}
-            >
-              {referencia === 'LENTA'
-                ? `🐢 Guía paso a paso: ${senaActual.palabra}`
-                : `▶ Seña: ${senaActual.palabra}`}
-            </span>
-            {!esNoLector && (
-              <div
-                style={{
-                  fontSize: '0.85rem',
-                  color: '#F8FAFC',
-                  maxWidth: '340px',
-                  textAlign: 'left',
-                  backgroundColor: 'rgba(15, 23, 42, 0.75)',
-                  padding: '8px 12px',
-                  borderRadius: '10px',
-                }}
-              >
-                {reglaLSM.pasos.map((paso) => (
-                  <div key={paso}>{paso}</div>
-                ))}
-              </div>
-            )}
-            <div
-              style={{
-                display: 'flex',
-                gap: '8px',
-                flexWrap: 'wrap',
-                justifyContent: 'center',
-              }}
-            >
-              <button
-                type="button"
-                className="btn-secondary-aaa"
-                onClick={() => setVerVideoWikisigns((v) => !v)}
-              >
-                {verVideoWikisigns
-                  ? '🖼️ Ver imagen'
-                  : '🎬 Video WikiSigns (YouTube)'}
-              </button>
-              <button
-                type="button"
-                className="btn-success-aaa"
-                onClick={() => {
-                  setReferencia('OCULTA');
-                  intentoFinalizadoRef.current = false;
-                  manoPresenteRef.current = false;
-                  setMostrarResultado(false);
-                }}
-              >
-                ✓ {esNoLector ? '¡Listo!' : '¡Listo, intentar de nuevo!'}
-              </button>
-            </div>
-          </div>
-        )}
+        {!referenciaEnResultado && contenidoReferencia}
       </div>
+
+      {referenciaEnResultado && contenidoReferencia}
 
       {/* Controles principales debajo del visor: "Ver seña de nuevo" y "Calificar seña ahora" */}
       {fase !== 'REFERENCIA' && (
@@ -1175,6 +1664,7 @@ export const ModuloLSMView: React.FC<ModuloLSMViewProps> = ({
               fontSize: '1rem',
               borderRadius: '16px',
             }}
+            aria-keyshortcuts="R"
             onClick={() => setReferencia('NORMAL')}
           >
             <span aria-hidden="true">🔁</span>
@@ -1191,7 +1681,7 @@ export const ModuloLSMView: React.FC<ModuloLSMViewProps> = ({
                 fontSize: '1rem',
                 borderRadius: '16px',
               }}
-              disabled={analizando || guardando || !manosDetectadas}
+              disabled={analizando || guardando || practicaPausada || Boolean(avisoEncuadre) || esperandoManoNueva || !manosDetectadas}
               onClick={() => {
                 capturaActivaRef.current = false;
                 setCuenta(null);
@@ -1268,7 +1758,7 @@ export const ModuloLSMView: React.FC<ModuloLSMViewProps> = ({
                   <p className="text-support">
                     {esCasi
                       ? `Intento ${intentosFallidos} de ${MAX_INTENTOS} sin penalización · ${reglaLSM.instruccionCorta}`
-                      : `Seña "${senaActual.palabra}" validada correctamente (+25 ★)`}
+                      : `Seña "${senaActual.palabra}" reconocida${puntosOtorgados ? ` (+${puntosOtorgados} ★)` : ''}`}
                   </p>
                 )}
               </div>
@@ -1341,6 +1831,21 @@ export const ModuloLSMView: React.FC<ModuloLSMViewProps> = ({
         </div>
       )}
 
+      {autoavanceActivo && ofreceAutoavance && (
+        <div className="card-aaa tarjeta-autoavance">
+          <p role="timer" aria-live="off">
+            {autoavanceEnPausa ? 'Avance en pausa' : 'Siguiente seña'} · {segundosAutoavance} s
+          </p>
+          <button
+            type="button"
+            className="btn-secondary-aaa"
+            onClick={() => setPausaAutoavance((pausado) => !pausado)}
+          >
+            {pausaAutoavance ? 'Reanudar avance' : 'Pausar avance'}
+          </button>
+        </div>
+      )}
+
       {errorIntento && (
         <div
           className="card-aaa"
@@ -1373,9 +1878,7 @@ export const ModuloLSMView: React.FC<ModuloLSMViewProps> = ({
           <button
             type="button"
             className="btn-primary-aaa"
-            onClick={() =>
-              setIdEjercicioSeleccionado(siguienteSenaGlobal.id_ejercicio)
-            }
+            onClick={() => avanzarSena(idSiguienteManual)}
           >
             Practicar siguiente seña ({siguienteSenaGlobal.palabra_o_sena}) →
           </button>
@@ -1397,18 +1900,7 @@ export const ModuloLSMView: React.FC<ModuloLSMViewProps> = ({
               type="button"
               className="btn-secondary-aaa"
               disabled={analizando}
-              onClick={() => {
-                intentoFinalizadoRef.current = false;
-                manoPresenteRef.current = false;
-                capturaActivaRef.current = false;
-                muestrasPrecisionRef.current = [];
-                setCuenta(null);
-                setManosDetectadas(false);
-                setReferencia('OCULTA');
-                setMostrarResultado(false);
-                setErrorIntento(null);
-                setUltimoIntentoAprobado(false);
-              }}
+              onClick={reintentar}
             >
               Intentar de nuevo
             </button>
@@ -1417,9 +1909,8 @@ export const ModuloLSMView: React.FC<ModuloLSMViewProps> = ({
               type="button"
               className="btn-primary-aaa"
               disabled={analizando}
-              onClick={() =>
-                setIdEjercicioSeleccionado(siguienteSenaGlobal.id_ejercicio)
-              }
+              aria-keyshortcuts="N"
+              onClick={() => avanzarSena(idSiguienteManual)}
             >
               Siguiente seña: {siguienteSenaGlobal.palabra_o_sena} →
             </button>
